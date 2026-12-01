@@ -33,7 +33,7 @@ type NotifySeries = {
 };
 
 const STATE_KEY='chapter_notify_state_v1';
-const SITE_ORIGIN='https://crescentmoonmanga.com';
+const SITE_ORIGIN='https://crescentmoongr.top';
 const RUNTIME_ENV_KEY='__CRESCENT_CHAPTER_NOTIFIER_ENV__';
 
 const clean=(v:any)=>String(v||'').trim();
