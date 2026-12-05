@@ -1,6 +1,6 @@
 import type { APIRoute } from 'astro';
 import { requireAdminSession } from '../../../../lib/auth';
-import { supabaseGet, supabasePatch, supabasePost } from '../../../../lib/supabase';
+import { supabaseGet, supabasePatch, supabasePost,syncPublicSetting } from '../../../../lib/supabase';
 
 export const prerender=false;
 
@@ -37,5 +37,6 @@ export const POST:APIRoute=async({request,cookies})=>{
     );
   }
 
-  return Response.redirect(new URL('/admin/ads?success='+encodeURIComponent('Đã lưu mã quảng cáo.'),request.url),303);
+  await syncPublicSetting('reader_ad_html',html);
+    return Response.redirect(new URL('/admin/ads?success='+encodeURIComponent('Đã lưu mã quảng cáo.'),request.url),303);
 };

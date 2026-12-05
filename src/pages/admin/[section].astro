@@ -39,20 +39,20 @@ try{
       return bKey-aKey;
     });
   }
-  if(section==='announcement') announcementHtml=(await getServiceSiteSetting('site_announcement_html'))?.value||'';
-  if(section==='stickers') stickers=await (await import('../../lib/stickers')).getStickers();
-  if(section==='donate'){try{donate=JSON.parse((await getServiceSiteSetting('donate_config'))?.value||'{}')}catch{donate={}}}
+  if(section==='announcement') announcementHtml=(await getServiceSiteSetting('site_announcement_html',true))?.value||'';
+  if(section==='stickers') stickers=await (await import('../../lib/stickers')).getStickers(true);
+  if(section==='donate'){try{donate=JSON.parse((await getServiceSiteSetting('donate_config',true))?.value||'{}')}catch{donate={}}}
   if(section==='ads') adHtml=(await getSiteSetting('reader_ad_html',token))?.value||'';
   if(section==='social'){
     const raw=(await getSiteSetting('social_links',token))?.value||''; const parsed=raw?JSON.parse(raw):{}; if(parsed&&typeof parsed==='object')socialLinks=parsed;
   }
   if(section==='members'){try{members=await getAdminMembers(token)}catch(e){membersError=e instanceof Error?e.message:'Không tải được thành viên.'}}
   if(section==='comments'){try{adminComments=await getAdminSeriesComments(token); adminCommentRewardMap=new Map((await getCommentMemberRewards(adminComments.map((c:any)=>c.user_id).filter(Boolean))).map((x:any)=>[x.user_id,x]));}catch(e){commentsError=e instanceof Error?e.message:'Không tải được bình luận.'}}
-  if(section==='authors') authors=await getAuthors();
-  if(section==='genres') genresManaged=await getGenres();
+  if(section==='authors') authors=await getAuthors(true);
+  if(section==='genres') genresManaged=await getGenres(undefined,true);
   if(section==='tags') tagsManaged=await getTags(token);
   if(section==='add-series'){
-    const [a,g,t]=await Promise.allSettled([getAuthors(),getGenres(),getTags(token)]);
+    const [a,g,t]=await Promise.allSettled([getAuthors(true),getGenres(undefined,true),getTags(token)]);
     authors=a.status==='fulfilled'?a.value:[];
     genresManaged=g.status==='fulfilled'?g.value:[];
     tagsManaged=t.status==='fulfilled'?t.value:[];

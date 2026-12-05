@@ -1,6 +1,6 @@
 import type { APIRoute } from 'astro';
 import { env } from 'cloudflare:workers';
-import { getSeriesById, getAdminSeriesById } from '../../../lib/supabase';
+import { getPublicSeriesCover, getAdminSeriesById } from '../../../lib/supabase';
 import { requireAdminSession } from '../../../lib/auth';
 
 export const prerender = false;
@@ -9,7 +9,7 @@ export const GET: APIRoute = async ({ params, url, cookies }) => {
   const id = params.id;
   if (!id) return new Response('Not found', { status: 404 });
 
-  let series = await getSeriesById(id);
+  let series = await getPublicSeriesCover(id);
   let isAdminPreview = false;
   if(!series && url.searchParams.get('admin')==='1'){
     const admin=await requireAdminSession(cookies);

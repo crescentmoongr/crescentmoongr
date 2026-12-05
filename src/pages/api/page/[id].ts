@@ -1,6 +1,7 @@
 import type { APIRoute } from 'astro';
 import { env } from 'cloudflare:workers';
-import { supabaseGet, getSeriesById, type ChapterPage } from '../../../lib/supabase';
+import { supabaseGet, supabaseRpc, isPublishedSeries, type ChapterPage } from '../../../lib/supabase';
+import { findD1Page } from '../../../lib/d1Replica';
 import { getReaderSession, verifyPageSignature } from '../../../lib/readerSecurity';
 export const prerender=false;
 
@@ -29,11 +30,28 @@ export const GET:APIRoute=async({params,url,cookies,request})=>{
   if(!session)return denied(403,'SESSION');
   if(!await verifyPageSignature(id,seriesId,chapterId,session,exp,sig))return denied(403,'SIGNATURE');
   try{
-    // Preserve published-series and page ownership checks from v13.12.
-    if(!await getSeriesById(seriesId))return denied(404,'SERIES');
-    const rows=await supabaseGet<ChapterPage[]>(`chapter_pages?select=id,chapter_id,page_number,object_key,created_at&id=eq.${encodeURIComponent(id)}&chapter_id=eq.${encodeURIComponent(chapterId)}&limit=1`);
-    const pg=rows[0];if(!pg)return denied(404,'PAGE');
-    const o=await env.MANGA_STORAGE.get(pg.object_key);
+    // A D1 mapping is only a hint. Supabase validates the live relation and publication,
+    // and returns the actual key if the hint was stale. Never grant access from D1.
+    const hint=await findD1Page(chapterId,id);
+    let objectKey:string|null=null;
+    let verified=false;
+    if(hint&&/^\d+$/.test(id)){
+      try{
+        const result=await supabaseRpc<string|null>('cm_reader_image_ref',{p_page_id:id,p_chapter_id:chapterId,p_series_id:seriesId,p_expected_key:hint});
+        verified=true;
+        objectKey=result==='='?hint:result;
+      }catch(e){
+        // Before the optional SQL is installed, preserve the old image path.
+        if(!String(e).includes('PGRST202'))throw e;
+      }
+    }
+    if(!verified){
+    if(!await isPublishedSeries(seriesId))return denied(404,'SERIES');
+    const rows=await supabaseGet<Pick<ChapterPage,'object_key'>[]>(`chapter_pages?select=object_key&id=eq.${encodeURIComponent(id)}&chapter_id=eq.${encodeURIComponent(chapterId)}&limit=1`);
+    objectKey=rows[0]?.object_key??null;
+    }
+    if(!objectKey)return denied(404,'PAGE');
+    const o=await env.MANGA_STORAGE.get(objectKey);
     if(!o)return denied(404,'R2_OBJECT');
     const h=new Headers();o.writeHttpMetadata(h);
     h.set('etag',o.httpEtag);h.set('cache-control','private, no-store');

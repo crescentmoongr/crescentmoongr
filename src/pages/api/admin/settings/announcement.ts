@@ -1,6 +1,7 @@
 import type { APIRoute } from 'astro';
 import { env } from 'cloudflare:workers';
 import { requireAdminSession } from '../../../../lib/auth';
+import { syncPublicSetting } from '../../../../lib/supabase';
 import { sanitizeRichText } from '../../../../lib/richText';
 
 export const prerender=false;
@@ -26,6 +27,7 @@ async function saveAnnouncement(html:string){
     })
   });
   if(!r.ok) throw new Error(`Supabase ${r.status}: ${await r.text()}`);
+  await syncPublicSetting('site_announcement_html',html);
 }
 
 export const POST:APIRoute=async({request,cookies})=>{

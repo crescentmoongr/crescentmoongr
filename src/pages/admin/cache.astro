@@ -1,0 +1,54 @@
+---
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import AdminSidebar from '../../components/AdminSidebar.astro';
+import { requireAdminSession } from '../../lib/auth';
+import { hasPublicKV, publicSettingStatus } from '../../lib/supabase';
+import { d1Status } from '../../lib/d1Replica';
+export const prerender=false;
+const admin=await requireAdminSession(Astro.cookies);
+if(!admin)return Astro.redirect('/login?next=%2Fadmin%2Fcache');
+const connected=hasPublicKV();
+const d1=await d1Status();
+const groups:Record<string,string>={series:"Danh mục truyện",chapters:"Danh sách chapter",authors:"Tác giả",genres:"Thể loại",tags:"Tag",pages:"Thông tin trang ảnh (R2)"};
+const statuses=await publicSettingStatus();
+const labels:Record<string,string>={
+  sticker_manifest:'Danh sách sticker',donate_config:'Donate / QR',
+  site_announcement_html:'Thông báo chung',reader_ad_html:'Quảng cáo',social_links:'Mạng xã hội'
+};
+const success=Astro.url.searchParams.get('success');
+const error=Astro.url.searchParams.get('error');
+---
+<BaseLayout title="Cloudflare KV / D1 — Admin">
+  <section class="admin-card admin-wide"><h1>Admin</h1><p class="meta">Đăng nhập: {admin.user.email}</p>
+  {success&&<div class="notice success">{success}</div>}{error&&<div class="notice error">{error}</div>}</section>
+  <div class="admin-dashboard-layout wp-admin-layout">
+    <AdminSidebar active="cache"/>
+    <div class="admin-dashboard-content"><section class="admin-card admin-wide">
+      <h2>Cloudflare KV</h2>
+      <p class="meta">Sao chép cấu hình công khai từ Supabase sang KV để giảm Egress. Không xóa dữ liệu gốc, không chuyển tài khoản hay quyền đọc truyện.</p>
+      <div class:list={['notice',connected?'success':'error']}>{connected?'Đã nhận binding CRESCENT_CACHE.':'Chưa nhận binding CRESCENT_CACHE. Website vẫn dùng Supabase như trước.'}</div>
+      <ul>{statuses.map(({key,ready})=><li><strong>{labels[key]}</strong> — {ready?'Có bản sao KV':'Chưa có hoặc đã hết hạn'}</li>)}</ul>
+      <form method="POST" action="/api/admin/cache/warm" class="admin-form">
+        <button class="button" type="submit" disabled={!connected}>Đồng bộ dữ liệu sang KV</button>
+      </form>
+      <p class="meta">Bản sao cấu hình tự hết hạn sau 10 phút và được tải lại khi cần. Sau khi lưu trong Admin, bản sao được cập nhật; các khu vực khác có thể thấy thay đổi chậm một chút. Danh mục công khai và thống kê được tự cache khi có người đọc.</p>
+      <p class="meta">Không cần bấm đồng bộ thường xuyên. Nếu KV lỗi, website tự đọc dữ liệu từ Supabase.</p>
+    </section>
+    <section class="admin-card admin-wide">
+      <h2>Cloudflare D1 — chuyển dần dữ liệu</h2>
+      <p class="meta">Từng nhóm mặc định tắt. Đồng bộ và đối chiếu bản sao công khai trước khi bật đọc D1. Supabase giữ bản gốc; tài khoản, bình luận, mật khẩu và quyền đọc không di chuyển.</p>
+      <div class:list={['notice',d1.schema?'success':'error']}>{!d1.bound?'Chưa gắn CRESCENT_DB.':!d1.schema?'Đã gắn D1 nhưng chưa có schema hoặc D1 đang lỗi.':'D1 đã sẵn sàng.'}</div>
+      {d1.groups.map(g=><div style="padding:12px 0;border-bottom:1px solid var(--border,#ddd)">
+        <strong>{groups[g.group_name]}</strong> — {g.busy?'Đang cập nhật / chờ khôi phục':g.enabled?'Đang ưu tiên D1':'Dùng Supabase / KV'}
+        <p class="meta">Bản sao còn hiệu lực: {g.rows_count} dòng / {g.datasets} tập dữ liệu. {g.group_name==='pages'?'Sao chép dần khi độc giả mở chapter.':''}</p>
+        <form method="POST" action="/api/admin/cache/d1" style="display:flex;gap:8px;flex-wrap:wrap">
+          <input type="hidden" name="group" value={g.group_name}/>
+          <button class="button" type="submit" name="action" value="enable" disabled={!!g.enabled||!!g.busy}>Đồng bộ và bật</button>
+          <button class="button" type="submit" name="action" value="disable" disabled={!g.enabled}>Tắt D1</button>
+          {g.busy&&<button class="button" type="submit" name="action" value="reset" onclick="return confirm('Chỉ khôi phục khi không còn thao tác sửa dữ liệu nào; khóa dưới 10 phút sẽ được giữ lại.')">Khôi phục khóa cũ</button>}
+        </form>
+      </div>)}
+      <p class="meta">Nếu bản sao hết hạn hoặc bị lỗi, website đọc nguồn cũ. Sửa dữ liệu bằng Admin sẽ vô hiệu hóa bản sao liên quan. Không xóa dữ liệu gốc.</p>
+    </section></div>
+  </div>
+</BaseLayout>

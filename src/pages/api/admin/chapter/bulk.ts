@@ -26,9 +26,11 @@ export const POST:APIRoute=async({request,cookies,redirect})=>{
       }else if(action==='draft'){
         await supabasePatch(`chapters?id=eq.${encodeURIComponent(id)}&series_id=eq.${encodeURIComponent(sid)}`,session.token,{is_published:false});
       }else if(action==='delete'){
+        const existing=await getAdminChapter(id,session.token);
+        if(!existing||existing.series_id!==sid)throw Error("Không tìm thấy chapter.");
         const pages=await getAdminChapterPages(id,session.token);
-        for(const pg of pages)try{await env.MANGA_STORAGE.delete(pg.object_key)}catch{}
         await supabaseDelete(`chapters?id=eq.${encodeURIComponent(id)}&series_id=eq.${encodeURIComponent(sid)}`,session.token);
+        for(const pg of pages)try{await env.MANGA_STORAGE.delete(pg.object_key)}catch{}
       }else throw new Error('Thao tác không hợp lệ.');
     }
     return redirect(`/admin/series/${sid}?success=`+encodeURIComponent(`Đã áp dụng cho ${ids.length} chapter.`));

@@ -1,6 +1,6 @@
 import type {APIRoute} from 'astro';
 import {requireAdminSession} from '../../../../lib/auth';
-import {getServiceSiteSetting} from '../../../../lib/supabase';
+import {getServiceSiteSetting,syncPublicSetting} from '../../../../lib/supabase';
 import {env} from 'cloudflare:workers';
 export const prerender=false;
 const text=(form:FormData,key:string,max:number)=>String(form.get(key)||'').trim().slice(0,max);
@@ -10,7 +10,7 @@ export const POST:APIRoute=async({request,cookies})=>{
   const redirect=(key:string,message:string)=>Response.redirect(new URL(`/admin/donate?${key}=${encodeURIComponent(message)}`,request.url),303);
   try{
     const form=await request.formData();
-    let old:any={};try{old=JSON.parse((await getServiceSiteSetting('donate_config'))?.value||'{}')}catch{}
+    const old=JSON.parse((await getServiceSiteSetting('donate_config',true))?.value||'{}');
     let qr=typeof old.qr==='string'?old.qr:'';
     const file=form.get('qr');
     if(file instanceof File && file.size>0){
@@ -40,6 +40,7 @@ export const POST:APIRoute=async({request,cookies})=>{
       body:JSON.stringify({key:'donate_config',value,updated_at:new Date().toISOString()})
     });
     if(!response.ok)throw new Error(`Supabase ${response.status}: ${await response.text()}`);
+    await syncPublicSetting('donate_config',value);
     return redirect('success','Đã lưu Donate.');
   }catch(e:any){return redirect('error',e?.message||'Không lưu được Donate.');}
 };

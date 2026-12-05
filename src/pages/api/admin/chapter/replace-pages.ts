@@ -5,8 +5,7 @@ import {
   getAdminChapter,
   getAdminChapterPages,
   getAdminSeriesById,
-  supabaseDelete,
-  supabasePost,
+  withPageWrite,
   type ChapterPage,
 } from '../../../../lib/supabase';
 
@@ -74,9 +73,10 @@ export const POST:APIRoute=async({request,cookies,redirect})=>{
 
     // Swap DB references only after all R2 uploads succeeded.
     // If the insert fails, restore the previous page rows below.
-    await supabaseDelete(`chapter_pages?chapter_id=eq.${encodeURIComponent(chapterId)}`,token);
+    await withPageWrite(async(post,remove)=>{
+    await remove(chapterId);
     try{
-      await supabasePost<ChapterPage[]>('chapter_pages',token,newRows);
+      await post<ChapterPage[]>(newRows);
       swapped=true;
     }catch(insertError){
       const restoreRows=oldPages.map(p=>({
@@ -85,10 +85,11 @@ export const POST:APIRoute=async({request,cookies,redirect})=>{
         object_key:p.object_key,
       }));
       if(restoreRows.length){
-        try{await supabasePost<ChapterPage[]>('chapter_pages',token,restoreRows)}catch{}
+        try{await post<ChapterPage[]>(restoreRows)}catch{}
       }
       throw insertError;
     }
+    },token);
 
     // New DB references are live. Old R2 objects are now unreferenced, so clean them up.
     // A cleanup failure does not break the chapter; it only leaves an orphan object.

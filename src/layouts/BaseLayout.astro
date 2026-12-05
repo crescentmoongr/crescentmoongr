@@ -1,6 +1,6 @@
 ---
 import '../styles/global.css';
-import { PRIMARY_ORIGIN, MIGRATION_END } from '../lib/domainMigration';
+import { PRIMARY_ORIGIN } from '../lib/domainMigration';
 import { getSession } from '../lib/auth';
 import { getSiteSettings, getMyMemberRewards } from '../lib/supabase';
 export const prerender=false;
@@ -24,7 +24,7 @@ let headerRewards:any=providedMemberRewards ?? null;
 if(layoutSession && providedMemberRewards === undefined){ try{ headerRewards=await getMyMemberRewards(layoutSession.token); }catch{} }
 const headerRankIcon=user?.role==='admin'?'👑':(rankIconMap[headerRewards?.rank_key]||'');
 
-// Public site settings are loaded in one Supabase request to avoid extra subrequests.
+// Public site settings use the optional KV replica; Admin is always uncached.
 // /admin and its sub-routes intentionally skip public ads/socials.
 const isAdminPage = Astro.url.pathname === '/admin' || Astro.url.pathname.startsWith('/admin/');
 let siteAdHtml = '';
@@ -46,7 +46,7 @@ const hasSocialLinks=!!(socialLinks.facebook||socialLinks.telegram||socialLinks.
 <html lang="vi">
 <head>
   <meta charset="UTF-8" />
-  <meta name="cm-build-version" content="13.08" />
+  <meta name="cm-build-version" content="13.46" />
   <meta name="viewport" content="width=device-width" />
 
   <!-- Google Analytics 4 -->
@@ -218,11 +218,6 @@ const hasSocialLinks=!!(socialLinks.facebook||socialLinks.telegram||socialLinks.
     {user?<a href="/account" class={user.role==='admin'?'admin-celestial-gold':''}>{headerRankIcon&&<span class="member-rank-icon">{headerRankIcon}</span>}{user.display_name||user.username||'Tài khoản'}</a>:<a href="/login">Đăng nhập</a>}
   </nav>
 </header>
-{!isAdminPage && Astro.url.hostname === new URL(PRIMARY_ORIGIN).hostname && Date.now() < MIGRATION_END && (
-  <aside style="margin:12px auto;padding:10px 16px;max-width:1100px;text-align:center;background:#f8eaf7;color:#805486;border-radius:14px;font-size:.85rem">
-    🌙 Nhà Trăng đã chuyển sang crescentmoongr.top. <a href={'https://crescentmoonmanga.com' + Astro.url.pathname + Astro.url.search} style="color:inherit;text-decoration:underline">Chuyển dữ liệu trình duyệt từ địa chỉ cũ</a> · Hãy lưu địa chỉ mới nhé!
-  </aside>
-)}
 <main class="shell">
 <slot />
 

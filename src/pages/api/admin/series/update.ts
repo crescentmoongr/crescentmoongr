@@ -22,7 +22,7 @@ export const POST:APIRoute=async({request,cookies,redirect})=>{
     const authorNames=parseAuthors(clean(f.get('author')));
     const authorName=authorNames.join(', ');
     if(authorNames.length){
-      const existingAuthors=await getAuthors();
+      const existingAuthors=await getAuthors(true);
       const existingKeys=new Set(existingAuthors.map(a=>a.name.trim().toLocaleLowerCase('vi-VN')));
       for(const name of authorNames){
         const key=name.toLocaleLowerCase('vi-VN');

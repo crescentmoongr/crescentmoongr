@@ -12,6 +12,20 @@
       "bucket_name": "manga-storage"
     }
   ],
+  // Bật KV bằng cách bỏ comment dòng dưới và điền ID namespace thật.
+  // Nếu SESSION đã có trên Worker, giữ binding SESSION trong cùng mảng.
+ "kv_namespaces": [
+  {
+    "binding": "SESSION",
+    "id": "13e59a0c7a564ec1a09da21bd819d5d7"
+  },
+  {
+    "binding": "CRESCENT_CACHE",
+    "id": "41eb41343e5549e3bb50c3405f95dd9d"
+  }
+],
+  // D1: bỏ comment sau khi tạo DB, thay ID thật và chạy migration trước khi deploy.
+ "d1_databases": [{"binding":"CRESCENT_DB","database_name":"crescent-reader-db","database_id":"45cf37b1-0dc0-4f16-b41d-86794b0244fc","migrations_dir":"migrations"}],
   "main": "./src/worker.js",
   "triggers": {
     "crons": [

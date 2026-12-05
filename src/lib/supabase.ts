@@ -1,4 +1,17 @@
 import { env } from 'cloudflare:workers';
+import { d1Read, beginD1Write, finishD1Write, type D1Group } from './d1Replica';
+import { readReplica, writeReplica, forgetReplica, replicaPresent, type PublicKV } from './kvCache';
+
+const cacheBinding=():PublicKV|undefined=>env.CRESCENT_CACHE;
+const cached=<T>(key:string,ttl:number,load:()=>Promise<T>)=>readReplica(cacheBinding(),key,ttl,load);
+const invalidate=(...keys:string[])=>forgetReplica(cacheBinding(),keys);
+const SETTINGS_TTL=600;
+// Public-read settings only. Do not include notifier state or any private settings.
+export const PUBLIC_SETTING_KEYS=['sticker_manifest','donate_config','site_announcement_html','reader_ad_html','social_links'] as const;
+const serviceSettings=new Set<string>(PUBLIC_SETTING_KEYS.slice(0,3));
+const publicSettings=new Set<string>(PUBLIC_SETTING_KEYS.slice(3));
+const settingCacheKey=(key:string)=>'setting:'+key;
+
 
 export type Series = {
   id: string; title: string; slug: string; description: string | null; alternative_title?: string | null;
@@ -18,32 +31,92 @@ function config(){
   if(!url||!key) throw new Error('Thiếu SUPABASE_URL hoặc SUPABASE_PUBLISHABLE_KEY trên Cloudflare.');
   return {url:String(url).replace(/\/$/,''), key:String(key)};
 }
-async function req<T>(method:string,path:string, token?:string, body?:unknown):Promise<T>{
+async function req<T>(method:string,path:string, token?:string, body?:unknown,alreadyFenced=false):Promise<T>{
   const {url,key}=config();
+  const lock=method==='GET'||alreadyFenced?null:await beginD1Write(path);
+  try{
   const r=await fetch(`${url}/rest/v1/${path}`,{
     method,
     headers:{apikey:key,Authorization:`Bearer ${token||key}`,Accept:'application/json','Content-Type':'application/json',Prefer:'return=representation'},
     body: body===undefined?undefined:JSON.stringify(body),
   });
   if(!r.ok){const d=await r.text(); throw new Error(`Supabase ${r.status}: ${d}`)}
-  if(r.status===204) return undefined as T;
-  const t=await r.text(); return (t?JSON.parse(t):undefined) as T;
+  const t=r.status===204?'':await r.text();
+  const data=(t?JSON.parse(t):undefined) as T;
+  if(method!=='GET'){
+    const table=path.split('?')[0];
+    if(table==='series'){
+      const ids=Array.isArray(data)?data.map(row=>row?.id).filter((id):id is string=>typeof id==='string'&&/^[0-9a-f-]{36}$/i.test(id)):[];
+      await invalidate('series:list','series:newest','chapters:public',...ids.map(id=>'chapters:series:'+id));
+    }
+    if(table==='chapters'){
+      const ids=Array.isArray(data)?data.map(row=>row?.series_id).filter((id):id is string=>typeof id==='string'&&/^[0-9a-f-]{36}$/i.test(id)):[];
+      await invalidate('chapters:public',...ids.map(id=>'chapters:series:'+id));
+    }
+    if(table==='authors'||table==='rpc/admin_save_author'||table==='rpc/admin_delete_author')await invalidate('authors');
+    if(table==='genres'||table==='rpc/admin_save_genre'||table==='rpc/admin_delete_genre')await invalidate('genres','series:list','series:newest');
+    if(table==='tags'||table==='rpc/admin_save_tag'||table==='rpc/admin_delete_tag')await invalidate('tags','series:list','series:newest');
+  }
+  return data;
+  }finally{await finishD1Write(lock)}
 }
 export const supabaseGet=<T>(path:string,token?:string)=>req<T>('GET',path,token);
 export const supabasePost=<T>(path:string,token:string,body:unknown)=>req<T>('POST',path,token,body);
+// Keep a single writer fence over the multi-step page replacement, including restoration.
+export async function withPageWrite<T>(run:(post:<R>(body:unknown)=>Promise<R>,remove:(chapterId:string)=>Promise<unknown>)=>Promise<T>,token:string){
+  const lock=await beginD1Write('chapter_pages');
+  try{return await run(<R>(body:unknown)=>req<R>('POST','chapter_pages',token,body,true),chapterId=>req('DELETE',`chapter_pages?chapter_id=eq.${encodeURIComponent(chapterId)}`,token,undefined,true))}
+  finally{await finishD1Write(lock)}
+}
 export const supabasePatch=<T>(path:string,token:string,body:unknown)=>req<T>('PATCH',path,token,body);
 export const supabaseDelete=<T>(path:string,token:string)=>req<T>('DELETE',path,token);
 export const supabaseRpc=<T>(name:string,body:unknown,token?:string)=>req<T>('POST',`rpc/${name}`,token,body);
 export async function hasAdminSeriesPassword(id:string,token:string){const r=await supabaseGet<any[]>(`series_passwords?select=series_id&series_id=eq.${encodeURIComponent(id)}&limit=1`,token);return !!r[0];}
 
-export async function getSeriesList(){return supabaseGet<Series[]>('series?select=*&is_published=eq.true&order=updated_at.desc')}
-export async function getNewestSeries(){return supabaseGet<Series[]>('series?select=*&is_published=eq.true&order=created_at.desc')}
+// Public anonymous projections only; exact count prevents silently caching a truncated catalog.
+const chapterColumns='id,series_id,chapter_number,title,access_type,is_published,published_at,sort_order,created_at,updated_at';
+const seriesFields='id title slug description alternative_title author artist raw_url raw_cmoa_url raw_renta_url raw_links related_series_ids cover_key type status is_published access_type genres tags favorite_count created_at updated_at'.split(' ');
+async function catalogRows<T>(path:string):Promise<T[]>{
+  const {url,key}=config();
+  const rows:T[]=[];let total:number|undefined;const chunk=200;
+  for(let offset=0;offset<9000;offset+=chunk){
+    const r=await fetch(`${url}/rest/v1/${path}&limit=${chunk}&offset=${offset}`,{headers:{apikey:key,Authorization:`Bearer ${key}`,Accept:'application/json',Prefer:'count=exact'}});
+    if(!r.ok)throw Error('Không đọc được danh mục gốc: '+r.status);
+    const m=r.headers.get('content-range')?.match(/\/(\d+)$/);
+    if(!m)throw Error('Không xác minh được tổng số dòng nguồn.');
+    const n=Number(m[1]);
+    if(n>9000||total!==undefined&&n!==total)throw Error('Danh mục quá lớn hoặc đang thay đổi. Thử lại sau.');
+    total=n;
+    const part=await r.json() as T[];
+    if(!Array.isArray(part)||part.length!==Math.min(chunk,total-offset))throw Error('Dữ liệu nguồn bị thiếu hoặc thay đổi.');
+    rows.push(...part);
+    if(rows.length===total)return rows;
+  }
+  throw Error('Danh mục vượt giới hạn đồng bộ.');
+}
+export async function loadD1Catalog(group:D1Group):Promise<any[]>{
+  if(group==='series'){
+    const rows=await catalogRows<Series>('series?select=*&is_published=eq.true&order=id.asc');
+    return rows.map(row=>Object.fromEntries(seriesFields.filter(k=>Object.hasOwn(row,k)).map(k=>[k,(row as any)[k]])));
+  }
+  if(group==='chapters')return catalogRows<Chapter>(`chapters?select=${chapterColumns}&is_published=eq.true&or=(published_at.is.null,published_at.lte.${encodeURIComponent(new Date().toISOString())})&order=published_at.desc.nullslast,created_at.desc,id.asc`);
+  if(group==='authors')return catalogRows<AuthorProfile>('authors?select=id,name,slug,x_url,created_at,updated_at&order=name.asc,id.asc');
+  if(group==='genres'||group==='tags')return catalogRows<GenreProfile>(`${group}?select=id,name,slug,created_at,updated_at&order=name.asc,id.asc`);
+  return [];
+}
+const dateDesc=(a:string|null,b:string|null)=>(b?Date.parse(b):0)-(a?Date.parse(a):0);
+const chapterSort=(a:Chapter,b:Chapter)=>(b.sort_order??-Infinity)-(a.sort_order??-Infinity)||b.chapter_number-a.chapter_number;
+export async function getSeriesList(live=false){const load=()=>supabaseGet<Series[]>('series?select=*&is_published=eq.true&order=updated_at.desc');return live?load():(await d1Read<Series>('series',()=>loadD1Catalog('series'),{fallback:()=>cached('series:list',90,load)})).sort((a,b)=>dateDesc(a.updated_at,b.updated_at))}
+export async function getNewestSeries(){return (await d1Read<Series>('series',()=>loadD1Catalog('series'),{fallback:()=>cached('series:newest',90,()=>supabaseGet<Series[]>('series?select=*&is_published=eq.true&order=created_at.desc'))})).sort((a,b)=>dateDesc(a.created_at,b.created_at))}
 export async function getAdminSeriesList(token:string){return supabaseGet<Series[]>('series?select=*&order=updated_at.desc',token)}
 export async function getSeriesBySlug(slug:string){const r=await supabaseGet<Series[]>(`series?select=*&slug=eq.${encodeURIComponent(slug)}&is_published=eq.true&limit=1`); return r[0]??null}
 export async function getSeriesById(id:string){const r=await supabaseGet<Series[]>(`series?select=*&id=eq.${encodeURIComponent(id)}&is_published=eq.true&limit=1`); return r[0]??null}
+// These are deliberately NOT KV-cached: publication and ownership checks stay live.
+export async function isPublishedSeries(id:string){const r=await supabaseGet<{id:string}[]>(`series?select=id&id=eq.${encodeURIComponent(id)}&is_published=eq.true&limit=1`);return !!r[0]}
+export async function getPublicSeriesCover(id:string){const r=await supabaseGet<Pick<Series,'id'|'cover_key'>[]>(`series?select=id,cover_key&id=eq.${encodeURIComponent(id)}&is_published=eq.true&limit=1`);return r[0]??null}
 export async function getAdminSeriesById(id:string,token:string){const r=await supabaseGet<Series[]>(`series?select=*&id=eq.${encodeURIComponent(id)}&limit=1`,token); return r[0]??null}
-export async function getChapters(seriesId:string){return supabaseGet<Chapter[]>(`chapters?select=id,series_id,chapter_number,title,access_type,is_published,published_at,sort_order,created_at,updated_at&series_id=eq.${encodeURIComponent(seriesId)}&is_published=eq.true&or=(published_at.is.null,published_at.lte.${encodeURIComponent(new Date().toISOString())})&order=sort_order.desc.nullslast,chapter_number.desc`)}
-export async function getAllPublicChapters(){const now=encodeURIComponent(new Date().toISOString());return supabaseGet<Chapter[]>(`chapters?select=id,series_id,chapter_number,title,access_type,is_published,published_at,sort_order,created_at,updated_at&is_published=eq.true&or=(published_at.is.null,published_at.lte.${now})&order=published_at.desc.nullslast,created_at.desc`)}
+export async function getChapters(seriesId:string){const load=()=>supabaseGet<Chapter[]>(`chapters?select=id,series_id,chapter_number,title,access_type,is_published,published_at,sort_order,created_at,updated_at&series_id=eq.${encodeURIComponent(seriesId)}&is_published=eq.true&or=(published_at.is.null,published_at.lte.${encodeURIComponent(new Date().toISOString())})&order=sort_order.desc.nullslast,chapter_number.desc`);return /^[0-9a-f-]{36}$/i.test(seriesId)?(await d1Read<Chapter>('chapters',()=>loadD1Catalog('chapters'),{parent:seriesId,fallback:()=>cached('chapters:series:'+seriesId,60,load)})).sort(chapterSort):load()}
+export async function getAllPublicChapters(){return d1Read<Chapter>('chapters',()=>loadD1Catalog('chapters'),{fallback:()=>cached('chapters:public',60,()=>{const now=encodeURIComponent(new Date().toISOString());return supabaseGet<Chapter[]>(`chapters?select=id,series_id,chapter_number,title,access_type,is_published,published_at,sort_order,created_at,updated_at&is_published=eq.true&or=(published_at.is.null,published_at.lte.${now})&order=published_at.desc.nullslast,created_at.desc`)})})}
 export async function getAdminChapters(seriesId:string,token:string){return supabaseGet<Chapter[]>(`chapters?select=*&series_id=eq.${encodeURIComponent(seriesId)}&order=sort_order.desc.nullslast,chapter_number.desc`,token)}
 export async function getAllAdminChapters(token:string){
   return supabaseGet<Chapter[]>('chapters?select=id,series_id,chapter_number,is_published,published_at,sort_order,created_at,updated_at',token);
@@ -59,7 +132,7 @@ export async function getPublicChapterById(id:string,token?:string){
   );
   return r[0]??null;
 }
-export async function getPublicChapterPages(chapterId:string){return supabaseGet<ChapterPage[]>(`chapter_pages?select=id,chapter_id,page_number,object_key,created_at&chapter_id=eq.${encodeURIComponent(chapterId)}&order=page_number.asc`)}
+export async function getPublicChapterPages(chapterId:string){const path=`chapter_pages?select=id,chapter_id,page_number,object_key,created_at&chapter_id=eq.${encodeURIComponent(chapterId)}&order=page_number.asc,id.asc`;return d1Read<ChapterPage>('pages',()=>catalogRows<ChapterPage>(path),{key:chapterId,fallback:()=>supabaseGet<ChapterPage[]>(path)})}
 export async function getAdminChapterPages(chapterId:string,token:string){return supabaseGet<ChapterPage[]>(`chapter_pages?select=*&chapter_id=eq.${encodeURIComponent(chapterId)}&order=page_number.asc`,token)}
 export const statusLabel=(s:Series['status'])=>({ongoing:'Đang tiến hành',completed:'Hoàn thành',hiatus:'Tạm ngưng',dropped:'Drop',upcoming:'Sắp ra mắt'} as any)[s]??s;
 export const accessLabel=(a:Chapter['access_type'])=>({public:'Public',password:'🔒 Mật khẩu',member:'🔒 Thành viên'} as any)[a]??a;
@@ -107,7 +180,7 @@ export async function getChapterStats(chapterIds:string[], token?:string){
   return supabaseGet<ChapterStat[]>(`chapter_stats?select=*&chapter_id=in.(${ids})`,token);
 }
 export async function getAllChapterStats(token?:string){
-  return supabaseGet<ChapterStat[]>('chapter_stats?select=chapter_id,view_count,updated_at',token);
+  const load=()=>supabaseGet<ChapterStat[]>('chapter_stats?select=chapter_id,view_count,updated_at',token);return token?load():cached('stats:all',180,load);
 }
 export function chapterAdminStatus(ch:Chapter){
   if(!ch.is_published) return 'Draft';
@@ -119,19 +192,51 @@ export function chapterAdminStatus(ch:Chapter){
 export type SiteSetting = { key:string; value:string | null; updated_at?:string };
 
 export async function getSiteSetting(key:string, token?:string){
-  const r=await supabaseGet<SiteSetting[]>(`site_settings?select=key,value,updated_at&key=eq.${encodeURIComponent(key)}&limit=1`,token);
-  return r[0]??null;
+  const load=async()=>{const r=await supabaseGet<SiteSetting[]>(`site_settings?select=key,value,updated_at&key=eq.${encodeURIComponent(key)}&limit=1`,token);return r[0]??null;};
+  return !token&&publicSettings.has(key)?cached(settingCacheKey(key),SETTINGS_TTL,load):load();
 }
 
 export async function getSiteSettings(keys:string[], token?:string){
-  const clean=keys.map(k=>String(k||'').trim()).filter(Boolean);
-  if(!clean.length) return [] as SiteSetting[];
-  const encoded=clean.map(k=>encodeURIComponent(k)).join(',');
-  return supabaseGet<SiteSetting[]>(`site_settings?select=key,value,updated_at&key=in.(${encoded})`,token);
+  const clean=[...new Set(keys.map(k=>String(k||'').trim()).filter(Boolean))];
+  if(!clean.length)return [] as SiteSetting[];
+  if(cacheBinding()&&!token&&clean.every(k=>publicSettings.has(k))){
+    const rows=await Promise.all(clean.map(k=>getSiteSetting(k)));
+    return rows.filter((r):r is SiteSetting=>r!==null);
+  }
+  return supabaseGet<SiteSetting[]>(`site_settings?select=key,value,updated_at&key=in.(${clean.map(encodeURIComponent).join(',')})`,token);
+}
+
+// The original write paths keep Supabase in sync for rollback; KV receives the same committed row.
+// If KV fails, expire/invalidate its copy and let the next request repopulate.
+export async function syncPublicSetting(key:string,value:string){
+  const kv=cacheBinding();
+  if(!kv||(!publicSettings.has(key)&&!serviceSettings.has(key)))return;
+  try{const row=publicSettings.has(key)?await readPublicSettingDirect(key):{key,value,updated_at:new Date().toISOString()};await writeReplica(kv,settingCacheKey(key),SETTINGS_TTL,row)}
+  catch{await invalidate(settingCacheKey(key))}
+}
+
+export function hasPublicKV(){return Boolean(cacheBinding())}
+export async function publicSettingStatus(){
+  const kv=cacheBinding();
+  if(!kv)return PUBLIC_SETTING_KEYS.map(key=>({key,ready:false}));
+  return Promise.all(PUBLIC_SETTING_KEYS.map(async key=>({key,ready:await replicaPresent(kv,settingCacheKey(key))})));
+}
+export async function warmPublicSettings(){
+  const kv=cacheBinding();
+  if(!kv)throw Error('Chưa gắn KV binding CRESCENT_CACHE.');
+  // Read all originals before writing, never seed defaults after an upstream error.
+  const rows=await Promise.all(PUBLIC_SETTING_KEYS.map(key=>serviceSettings.has(key)?getServiceSiteSetting(key,true):readPublicSettingDirect(key)));
+  const results=await Promise.allSettled(rows.map((row,i)=>writeReplica(kv,settingCacheKey(PUBLIC_SETTING_KEYS[i]),SETTINGS_TTL,row)));
+  return results.map((result,i)=>({key:PUBLIC_SETTING_KEYS[i],ok:result.status==='fulfilled'}));
+}
+async function readPublicSettingDirect(key:string){
+  const r=await supabaseGet<SiteSetting[]>(`site_settings?select=key,value,updated_at&key=eq.${encodeURIComponent(key)}&limit=1`);
+  return r[0]??null;
 }
 
 // Server-only helper for protected site settings that should not depend on public/admin RLS.
-export async function getServiceSiteSetting(key:string){
+export async function getServiceSiteSetting(key:string, live=false){
+  const load=async()=>{
   const url=String(env.SUPABASE_URL||'').replace(/\/$/,'');
   const serviceKey=String(env.SUPABASE_SERVICE_ROLE_KEY||'').trim();
   if(!url||!serviceKey) throw new Error('Thiếu SUPABASE_URL hoặc SUPABASE_SERVICE_ROLE_KEY trên Cloudflare.');
@@ -141,6 +246,8 @@ export async function getServiceSiteSetting(key:string){
   if(!r.ok) throw new Error(`Supabase ${r.status}: ${await r.text()}`);
   const rows=await r.json() as SiteSetting[];
   return rows[0]??null;
+  };
+  return !live&&serviceSettings.has(key)?cached(settingCacheKey(key),SETTINGS_TTL,load):load();
 }
 
 
@@ -273,8 +380,8 @@ export type GenreProfile = {
   updated_at:string;
 };
 
-export async function getAuthors(){
-  return supabaseGet<AuthorProfile[]>('authors?select=*&order=name.asc');
+export async function getAuthors(live=false){
+  const load=()=>supabaseGet<AuthorProfile[]>('authors?select=*&order=name.asc');return live?load():d1Read<AuthorProfile>('authors',()=>loadD1Catalog('authors'),{fallback:()=>cached('authors',300,load)});
 }
 
 export async function getAuthorBySlug(slug:string){
@@ -284,11 +391,11 @@ export async function getAuthorBySlug(slug:string){
 
 export type TagProfile = {id:string;name:string;slug:string;created_at:string;updated_at:string};
 export async function getTags(token?:string){
-  return supabaseGet<TagProfile[]>('tags?select=*&order=name.asc',token);
+  const load=()=>supabaseGet<TagProfile[]>('tags?select=*&order=name.asc',token);return token?load():d1Read<TagProfile>('tags',()=>loadD1Catalog('tags'),{fallback:()=>cached('tags',300,load)});
 }
 export async function getTagBySlug(slug:string){const rows=await supabaseGet<TagProfile[]>(`tags?select=*&slug=eq.${encodeURIComponent(slug)}&limit=1`);return rows[0]??null;}
-export async function getGenres(token?:string){
-  return supabaseGet<GenreProfile[]>('genres?select=*&order=name.asc',token);
+export async function getGenres(token?:string,live=false){
+  const load=()=>supabaseGet<GenreProfile[]>('genres?select=*&order=name.asc',token);return token||live?load():d1Read<GenreProfile>('genres',()=>loadD1Catalog('genres'),{fallback:()=>cached('genres',300,load)});
 }
 
 export async function getGenreBySlug(slug:string){
