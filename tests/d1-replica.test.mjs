@@ -2,10 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {registerHooks} from 'node:module';
 import {DatabaseSync} from 'node:sqlite';
-import {readFileSync} from 'node:fs';
+import {readFileSync,existsSync} from 'node:fs';
 const sql=new DatabaseSync(':memory:');
-sql.exec(readFileSync(new URL('../migrations/0001_crescent_replica.sql',import.meta.url),'utf8'));
-sql.exec(readFileSync(new URL('../migrations/0001_crescent_replica.sql',import.meta.url),'utf8'));
+const oldMigration=new URL('../migrations/0001_crescent_replica.sql',import.meta.url);
+// Fixture only: v13.47 release ships no obsolete installation SQL.
+const replicaSchema=existsSync(oldMigration)?readFileSync(oldMigration,'utf8'):"-- D1 ONLY. No Supabase data is modified.\nCREATE TABLE IF NOT EXISTS cm_replica_state (\n  group_name TEXT PRIMARY KEY,\n  enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0,1)),\n  epoch INTEGER NOT NULL DEFAULT 0,\n  verified_at INTEGER\n);\nINSERT OR IGNORE INTO cm_replica_state(group_name) VALUES\n ('series'),('chapters'),('authors'),('genres'),('tags'),('pages');\nCREATE TABLE IF NOT EXISTS cm_replica_writers (\n  group_name TEXT NOT NULL, writer_id TEXT NOT NULL, created_at INTEGER NOT NULL,\n  PRIMARY KEY(group_name,writer_id)\n);\nCREATE TABLE IF NOT EXISTS cm_replica_manifest (\n  group_name TEXT NOT NULL, cache_key TEXT NOT NULL, epoch INTEGER NOT NULL,\n  row_count INTEGER NOT NULL, expires_at INTEGER NOT NULL, saved_at INTEGER NOT NULL,\n  PRIMARY KEY(group_name,cache_key)\n);\nCREATE TABLE IF NOT EXISTS cm_replica_rows (\n  group_name TEXT NOT NULL, cache_key TEXT NOT NULL, epoch INTEGER NOT NULL,\n  row_id TEXT NOT NULL, ordinal INTEGER NOT NULL, parent_id TEXT,\n  json TEXT NOT NULL CHECK(json_valid(json)),\n  PRIMARY KEY(group_name,cache_key,row_id)\n);\nCREATE INDEX IF NOT EXISTS cm_replica_rows_parent\n ON cm_replica_rows(group_name,cache_key,epoch,parent_id,ordinal);\nCREATE INDEX IF NOT EXISTS cm_replica_rows_order\n ON cm_replica_rows(group_name,cache_key,epoch,ordinal);\n";
+sql.exec(replicaSchema);sql.exec(replicaSchema);
 let fail=false;
 class Statement{
   constructor(q,args=[]){this.q=q;this.args=args}

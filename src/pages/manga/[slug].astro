@@ -1,7 +1,7 @@
 ---
 import BaseLayout from '../../layouts/BaseLayout.astro';
 import {displayRawLinks} from '../../lib/seriesLinks';
-import { getChapters,getSeriesBySlug,statusLabel,getSeriesUserState,getReadingHistory,getChapterReads,getSeriesComments,getChapterStats,getSeriesList,getCommentMemberRewards,getMyMemberRewards,getCommentLikeStates } from '../../lib/supabase';
+import { getChapters,getSeriesBySlug,statusLabel,getSeriesUserState,getPublicFavoriteCount,getBookmark,getReadingHistory,getChapterReads,getSeriesComments,getChapterStats,getSeriesList,getCommentMemberRewards,getMyMemberRewards,getCommentLikeStates } from '../../lib/supabase';
 import { getSession } from '../../lib/auth';
 import { richTextToHtml,commentRichTextToHtml } from '../../lib/richText';
 import { slugifyTaxonomy } from '../../lib/slug';
@@ -13,10 +13,12 @@ if(!series&&!error) return new Response('Không tìm thấy truyện.',{status:4
 const session=series?await getSession(Astro.cookies):null;
 let ownRewards:any=null; if(session){try{ownRewards=await getMyMemberRewards(session.token)}catch{}}
 let bookmarked=false, favorited=false, favoriteCount=Number(series?.favorite_count||0), history=null, readIds=new Set<string>();
+let favoriteUnavailable=false;
 if(series&&session){
-  const [state,h,r]=await Promise.all([getSeriesUserState(series.id,session.token),getReadingHistory(series.id,session.user.id,session.token),getChapterReads(series.id,session.user.id,session.token)]);
-  bookmarked=!!state.bookmarked; favorited=!!state.favorited; favoriteCount=Number(state.favorite_count||favoriteCount||0); history=h; readIds=new Set(r.map(x=>x.chapter_id));
+  const [state,h,r]=await Promise.all([getSeriesUserState(series.id,session.token,session.user.id).catch(async()=>{favoriteUnavailable=true;const bookmark=await getBookmark(series.id,session.user.id,session.token).catch(()=>null);return {bookmarked:!!bookmark,favorited:false,favorite_count:0}}),getReadingHistory(series.id,session.user.id,session.token),getChapterReads(series.id,session.user.id,session.token)]);
+  bookmarked=!!state.bookmarked; favorited=!!state.favorited; favoriteCount=Number(state.favorite_count??favoriteCount??0); history=h; readIds=new Set(r.map(x=>x.chapter_id));
 }
+if(series&&!session)favoriteCount=await getPublicFavoriteCount(series.id,favoriteCount).catch(()=>{favoriteUnavailable=true;return 0});
 const continueChapter=history?chapters.find(c=>c.id===history.chapter_id):null;
 const latest=chapters[0]||null;
 const updated=latest?.published_at||series?.updated_at;
@@ -71,6 +73,7 @@ const flattenComments=(items:CommentNode[],level=0)=>{
   }
 };
 flattenComments(commentRoots);
+const favoriteError=Astro.url.searchParams.get('favorite_error');
 const commentError=Astro.url.searchParams.get('comment_error');
 const commentSuccess=Astro.url.searchParams.get('comment')==='success';
 ---
@@ -84,7 +87,7 @@ const commentSuccess=Astro.url.searchParams.get('comment')==='success';
   </div>
 
   <div class="manga-info">
-    <h1>{series.title}</h1>
+    <h1>{series.title}</h1>{favoriteError&&<div class="notice error">{favoriteError}</div>}{favoriteUnavailable&&<p class="meta">Tạm thời chưa tải được lượt yêu thích.</p>}
     {series.alternative_title&&<p class="series-alternative-title"><span>Tên khác:</span> {series.alternative_title}</p>}
 
     <div class="series-info-list">
@@ -110,14 +113,14 @@ const commentSuccess=Astro.url.searchParams.get('comment')==='success';
         ? <form method="POST" action="/api/library/favorite">
             <input type="hidden" name="series_id" value={series.id}/>
             <input type="hidden" name="return_to" value={`/manga/${series.slug}`}/>
-            <button class={`button favorite-button ${favorited?'is-favorited':''}`} type="submit" aria-pressed={favorited?'true':'false'}>
+            <button disabled={favoriteUnavailable} class={`button favorite-button ${favorited?'is-favorited':''}`} type="submit" aria-pressed={favorited?'true':'false'}>
               <span>{favorited?'Đã yêu thích':'Yêu thích'}</span>
-              <span class="favorite-count"><span class="favorite-count-heart" aria-hidden="true">♥</span>{favoriteCount}</span>
+              <span class="favorite-count"><span class="favorite-count-heart" aria-hidden="true">♥</span>{favoriteUnavailable?'—':favoriteCount}</span>
             </button>
           </form>
         : <a class="button favorite-button" href={`/login?next=${encodeURIComponent(`/manga/${series.slug}`)}`} title="Đăng nhập để yêu thích truyện">
             <span>Yêu thích</span>
-            <span class="favorite-count"><span class="favorite-count-heart" aria-hidden="true">♥</span>{favoriteCount}</span>
+            <span class="favorite-count"><span class="favorite-count-heart" aria-hidden="true">♥</span>{favoriteUnavailable?'—':favoriteCount}</span>
           </a>}
       {continueChapter
         ? <a class="button" href={`/read/${series.slug}/${continueChapter.chapter_number}`}>Đọc tiếp Chapter {continueChapter.chapter_number}</a>
@@ -347,7 +350,7 @@ document.querySelectorAll('[data-comment-like]').forEach(btn=>{
       btn.classList.toggle('is-liked',!!data.liked);
       btn.setAttribute('aria-pressed',String(!!data.liked));
       const heart=btn.querySelector('.comment-like-heart');if(heart)heart.textContent=data.liked?'♥':'♡';
-      const count=btn.querySelector('.comment-like-count');if(count)count.textContent=String(data.count);
+      const count=btn.querySelector('.comment-like-count');if(count&&typeof data.count==='number'&&Number.isFinite(data.count))count.textContent=String(data.count);
       btn.classList.remove('like-pop');void btn.offsetWidth;btn.classList.add('like-pop');
     }catch(e){alert(e instanceof Error?e.message:'Không thể thả tim bình luận.');}
     finally{btn.disabled=false;delete btn.dataset.busy;}

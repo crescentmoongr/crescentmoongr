@@ -73,7 +73,7 @@ const commentSuccess=Astro.url.searchParams.get('comment')==='success';
   <h2>Bạn thấy chapter này thế nào?</h2><p>Có thể chọn nhiều cảm xúc nè 💕</p>
   <div class="chapter-reaction-grid">{[
     ['support','👍','Ủng hộ'],['happy','😄','Vui'],['love','😍','Yêu thích'],['surprised','😮','Ngạc nhiên'],['angry','😡','Tức giận'],['sad','😢','Buồn']
-  ].map(([key,emoji,label])=><button type="button" class="chapter-reaction" data-reaction={key} aria-pressed="false"><span class="chapter-reaction-pill"><span aria-hidden="true">{emoji}</span> <strong data-count>0</strong></span><span class="chapter-reaction-label">{label}</span></button>)}</div>
+  ].map(([key,emoji,label])=><button type="button" class="chapter-reaction" data-reaction={key} aria-pressed="false"><span class="chapter-reaction-pill"><span aria-hidden="true">{emoji}</span> <strong data-count>…</strong></span><span class="chapter-reaction-label">{label}</span></button>)}</div>
   <p class="chapter-reaction-status" data-reaction-status aria-live="polite"></p>
 </section>}
 {allowed&&<div class="chapter-donate-cta"><span>🩹 Tặng Trăng mụt chiếc cao dán nho~ (˶◜ᵕ◝˶)</span> <a href="/donate" class="button secondary">Cứu trợ cột sống</a></div>}
@@ -703,20 +703,34 @@ if(reactionRoot instanceof HTMLElement){
       button.setAttribute('aria-pressed',String(selected));
     }
   };
-  fetch('/api/chapter-reactions?chapter_id='+encodeURIComponent(chapterId||''),{credentials:'same-origin'})
+  let loaded=false;
+  let pending=false;
+  const setLoading=(value)=>buttons.forEach(button=>{button.disabled=value});
+  const load=()=>{
+    if(loaded||pending)return;
+    pending=true;setLoading(true);setStatus('');
+    fetch('/api/chapter-reactions?chapter_id='+encodeURIComponent(chapterId||''),{credentials:'same-origin'})
     .then(async r=>{const data=await r.json();if(!r.ok)throw new Error(data.error||'Không tải được cảm xúc.');return data})
-    .then(render).catch(e=>setStatus(e.message));
+    .then(data=>{render(data);loaded=true})
+    .catch(e=>setStatus(e.message))
+    .finally(()=>{pending=false;setLoading(false)});
+  };
+  if('IntersectionObserver' in window){
+    const observer=new IntersectionObserver(entries=>{if(entries.some(e=>e.isIntersecting)){observer.disconnect();load()}},{rootMargin:'300px'});
+    observer.observe(reactionRoot);
+  }else load();
   buttons.forEach(button=>button.addEventListener('click',async()=>{
     if(reactionRoot.dataset.authenticated!=='1'){
       location.href='/login?next='+encodeURIComponent(location.pathname+location.search);return;
     }
-    if(button.disabled)return;
-    button.disabled=true;setStatus('');
+    if(!loaded){load();return;}
+    if(pending)return;
+    pending=true;setLoading(true);setStatus('');
     try{
       const response=await fetch('/api/chapter-reactions',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({chapter_id:chapterId,reaction:button.dataset.reaction})});
       const data=await response.json();if(!response.ok)throw new Error(data.error||'Không thể lưu cảm xúc.');render(data);
     }catch(e){setStatus(e instanceof Error?e.message:'Có lỗi xảy ra.');}
-    finally{button.disabled=false;}
+    finally{pending=false;setLoading(false);}
   }));
 }
 </script>

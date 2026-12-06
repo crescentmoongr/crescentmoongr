@@ -1,4 +1,5 @@
 import { env } from 'cloudflare:workers';
+import { reactionState, readD1Reactions, toggleD1Reaction, d1FavoriteList, d1FavoriteCounts } from './d1Reactions';
 import { d1Read, beginD1Write, finishD1Write, type D1Group } from './d1Replica';
 import { readReplica, writeReplica, forgetReplica, replicaPresent, type PublicKV } from './kvCache';
 
@@ -147,13 +148,33 @@ export async function getBookmark(seriesId:string, userId:string, token:string){
 }
 
 export type SeriesUserState = { bookmarked:boolean; favorited:boolean; favorite_count:number };
-export async function getSeriesUserState(seriesId:string,token:string){
+export async function getSeriesUserState(seriesId:string,token:string,userId:string){
+  if((await reactionState('favorite')).phase==='active'){
+    const [bookmark,state]=await Promise.all([getBookmark(seriesId,userId,token),readD1Reactions('favorite',seriesId,userId)]);
+    return {bookmarked:!!bookmark,favorited:state.mine.includes('love'),favorite_count:state.counts.love||0};
+  }
   const r=await supabaseRpc<SeriesUserState[]>('get_series_user_state',{p_series_id:seriesId},token);
   return r?.[0]??{bookmarked:false,favorited:false,favorite_count:0};
 }
-export async function toggleSeriesFavorite(seriesId:string,token:string){
+export async function toggleSeriesFavorite(seriesId:string,token:string,userId:string){
+  const state=await reactionState('favorite');
+  if(state.phase==='copying'||state.phase==='aborting')throw Error('Đang đồng bộ yêu thích, bạn thử lại sau ít phút nhé.');
+  if(state.phase==='active'){
+    if(!await isPublishedSeries(seriesId))throw Error('Không tìm thấy truyện.');
+    const result=await toggleD1Reaction('favorite',seriesId,userId,'love');
+    return {favorited:result.mine.includes('love'),favorite_count:result.counts.love||0};
+  }
   const r=await supabaseRpc<{favorited:boolean;favorite_count:number}[]>('toggle_series_favorite',{p_series_id:seriesId},token);
   return r?.[0]??{favorited:false,favorite_count:0};
+}
+export async function getPublicFavoriteCount(seriesId:string,oldCount:number){
+  if((await reactionState('favorite')).phase!=='active')return oldCount;
+  return (await readD1Reactions('favorite',seriesId,null)).counts.love||0;
+}
+export async function overlayFavoriteRanking<T extends {id:string;favorite_count?:number}>(series:T[]):Promise<T[]>{
+  if((await reactionState('favorite')).phase!=='active')return series;
+  const counts=await d1FavoriteCounts();
+  return series.map(s=>({...s,favorite_count:counts.get(s.id)||0}));
 }
 export async function getReadingHistory(seriesId:string,userId:string,token:string){
   const r=await supabaseGet<ReadingHistory[]>(`reading_history?select=*&user_id=eq.${encodeURIComponent(userId)}&series_id=eq.${encodeURIComponent(seriesId)}&limit=1`,token); return r[0]??null;
@@ -162,7 +183,8 @@ export async function getChapterReads(seriesId:string,userId:string,token:string
   return supabaseGet<ChapterRead[]>(`chapter_reads?select=*&user_id=eq.${encodeURIComponent(userId)}&series_id=eq.${encodeURIComponent(seriesId)}`,token);
 }
 export type FavoriteSeriesRow = { series_id:string; created_at:string|null };
-export async function getMyFavoriteSeries(token:string){
+export async function getMyFavoriteSeries(token:string,userId:string){
+  if((await reactionState('favorite')).phase==='active')return d1FavoriteList(userId);
   return supabaseRpc<FavoriteSeriesRow[]>('get_my_favorite_series',{},token);
 }
 export async function getMyBookmarks(userId:string,token:string){

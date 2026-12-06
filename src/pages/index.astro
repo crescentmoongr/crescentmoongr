@@ -1,6 +1,6 @@
 ---
 import BaseLayout from '../layouts/BaseLayout.astro';
-import { getSeriesList, getAllPublicChapters, statusLabel, getMyHistory, getServiceSiteSetting, getLatestSeriesComments, getCommentMemberRewards, getMyMemberRewards, getMyCheckinHistory, getAllChapterStats } from '../lib/supabase';
+import { getSeriesList, overlayFavoriteRanking, getAllPublicChapters, statusLabel, getMyHistory, getServiceSiteSetting, getLatestSeriesComments, getCommentMemberRewards, getMyMemberRewards, getMyCheckinHistory, getAllChapterStats } from '../lib/supabase';
 import { getSession } from '../lib/auth';
 import { richTextToHtml, commentRichTextToHtml } from '../lib/richText';
 export const prerender=false;
@@ -47,7 +47,8 @@ try{
     .map(item=>({...item,total_views:totals.get(item.id)||0}))
     .sort((a,b)=>b.total_views-a.total_views).slice(0,12);
 }catch(e){console.error('Top lượt xem unavailable:',e);}
-const favoriteRanking=[...allSeries].filter(x=>Number(x.favorite_count||0)>0).sort((a,b)=>Number(b.favorite_count||0)-Number(a.favorite_count||0)).slice(0,10);
+const rankingRows=await overlayFavoriteRanking(allSeries).catch(()=>[]);
+const favoriteRanking=[...rankingRows].filter(x=>Number(x.favorite_count||0)>0).sort((a,b)=>Number(b.favorite_count||0)-Number(a.favorite_count||0)).slice(0,10);
 // v12.18: the homepage hero is discovery-focused: choose 5 random public series with covers on each page request.
 const randomSlidePool=[...allSeries].filter(item=>Boolean(item.cover_key));
 for(let i=randomSlidePool.length-1;i>0;i--){

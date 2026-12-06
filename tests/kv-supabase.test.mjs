@@ -19,6 +19,7 @@ registerHooks({
     if(specifier==='cloudflare:workers')return {url:'data:text/javascript,export%20const%20env%3DglobalThis.mockCloudflareEnv',shortCircuit:true};
     if(specifier==='./kvCache')return next('./kvCache.ts',context);
     if(specifier==='./d1Replica')return next('./d1Replica.ts',context);
+    if(specifier==='./d1Reactions')return next('./d1Reactions.ts',context);
     return next(specifier,context);
   }
 });
