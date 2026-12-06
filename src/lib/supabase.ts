@@ -1,6 +1,6 @@
 import { env } from 'cloudflare:workers';
 import { reactionState, readD1Reactions, toggleD1Reaction, d1FavoriteList, d1FavoriteCounts } from './d1Reactions';
-import { d1Read, beginD1Write, finishD1Write, type D1Group } from './d1Replica';
+import { d1Read, beginD1Write, finishD1Write, TTL, type D1Group } from './d1Replica';
 import { readReplica, writeReplica, forgetReplica, replicaPresent, type PublicKV } from './kvCache';
 
 const cacheBinding=():PublicKV|undefined=>env.CRESCENT_CACHE;
@@ -105,6 +105,26 @@ export async function loadD1Catalog(group:D1Group):Promise<any[]>{
   if(group==='genres'||group==='tags')return catalogRows<GenreProfile>(`${group}?select=id,name,slug,created_at,updated_at&order=name.asc,id.asc`);
   return [];
 }
+// Only the next publication timestamp is read with service credentials; never
+// cache future chapter titles/content. If the check fails, revalidate in 60s.
+export async function chapterReplicaExpiry():Promise<number>{
+  const now=Date.now();
+  const short=now+60_000;
+  try{
+    const key=String(env.SUPABASE_SERVICE_ROLE_KEY||'').trim();
+    if(!key)return short;
+    const url=String(env.SUPABASE_URL||'').replace(/\/$/,'');
+    if(!url)return short;
+    const after=encodeURIComponent(new Date(now).toISOString());
+    const response=await fetch(`${url}/rest/v1/chapters?select=published_at&is_published=eq.true&published_at=gt.${after}&order=published_at.asc&limit=1`,{headers:{apikey:key,Authorization:`Bearer ${key}`,Accept:'application/json'}});
+    if(!response.ok)return short;
+    const rows=await response.json() as {published_at:string}[];
+    if(!Array.isArray(rows)||rows.length>1)return short;
+    const next=rows.length?Date.parse(rows[0].published_at):Infinity;
+    if(Number.isNaN(next)||next<=now)return short;
+    return Math.min(now+TTL.chapters*1000,next);
+  }catch{return short}
+}
 const dateDesc=(a:string|null,b:string|null)=>(b?Date.parse(b):0)-(a?Date.parse(a):0);
 const chapterSort=(a:Chapter,b:Chapter)=>(b.sort_order??-Infinity)-(a.sort_order??-Infinity)||b.chapter_number-a.chapter_number;
 export async function getSeriesList(live=false){const load=()=>supabaseGet<Series[]>('series?select=*&is_published=eq.true&order=updated_at.desc');return live?load():(await d1Read<Series>('series',()=>loadD1Catalog('series'),{fallback:()=>cached('series:list',90,load)})).sort((a,b)=>dateDesc(a.updated_at,b.updated_at))}
@@ -116,8 +136,8 @@ export async function getSeriesById(id:string){const r=await supabaseGet<Series[
 export async function isPublishedSeries(id:string){const r=await supabaseGet<{id:string}[]>(`series?select=id&id=eq.${encodeURIComponent(id)}&is_published=eq.true&limit=1`);return !!r[0]}
 export async function getPublicSeriesCover(id:string){const r=await supabaseGet<Pick<Series,'id'|'cover_key'>[]>(`series?select=id,cover_key&id=eq.${encodeURIComponent(id)}&is_published=eq.true&limit=1`);return r[0]??null}
 export async function getAdminSeriesById(id:string,token:string){const r=await supabaseGet<Series[]>(`series?select=*&id=eq.${encodeURIComponent(id)}&limit=1`,token); return r[0]??null}
-export async function getChapters(seriesId:string){const load=()=>supabaseGet<Chapter[]>(`chapters?select=id,series_id,chapter_number,title,access_type,is_published,published_at,sort_order,created_at,updated_at&series_id=eq.${encodeURIComponent(seriesId)}&is_published=eq.true&or=(published_at.is.null,published_at.lte.${encodeURIComponent(new Date().toISOString())})&order=sort_order.desc.nullslast,chapter_number.desc`);return /^[0-9a-f-]{36}$/i.test(seriesId)?(await d1Read<Chapter>('chapters',()=>loadD1Catalog('chapters'),{parent:seriesId,fallback:()=>cached('chapters:series:'+seriesId,60,load)})).sort(chapterSort):load()}
-export async function getAllPublicChapters(){return d1Read<Chapter>('chapters',()=>loadD1Catalog('chapters'),{fallback:()=>cached('chapters:public',60,()=>{const now=encodeURIComponent(new Date().toISOString());return supabaseGet<Chapter[]>(`chapters?select=id,series_id,chapter_number,title,access_type,is_published,published_at,sort_order,created_at,updated_at&is_published=eq.true&or=(published_at.is.null,published_at.lte.${now})&order=published_at.desc.nullslast,created_at.desc`)})})}
+export async function getChapters(seriesId:string){const load=()=>supabaseGet<Chapter[]>(`chapters?select=id,series_id,chapter_number,title,access_type,is_published,published_at,sort_order,created_at,updated_at&series_id=eq.${encodeURIComponent(seriesId)}&is_published=eq.true&or=(published_at.is.null,published_at.lte.${encodeURIComponent(new Date().toISOString())})&order=sort_order.desc.nullslast,chapter_number.desc`);return /^[0-9a-f-]{36}$/i.test(seriesId)?(await d1Read<Chapter>('chapters',()=>loadD1Catalog('chapters'),{parent:seriesId,expiry:chapterReplicaExpiry,fallback:()=>cached('chapters:series:'+seriesId,60,load)})).sort(chapterSort):load()}
+export async function getAllPublicChapters(){return d1Read<Chapter>('chapters',()=>loadD1Catalog('chapters'),{expiry:chapterReplicaExpiry,fallback:()=>cached('chapters:public',60,()=>{const now=encodeURIComponent(new Date().toISOString());return supabaseGet<Chapter[]>(`chapters?select=id,series_id,chapter_number,title,access_type,is_published,published_at,sort_order,created_at,updated_at&is_published=eq.true&or=(published_at.is.null,published_at.lte.${now})&order=published_at.desc.nullslast,created_at.desc`)})})}
 export async function getAdminChapters(seriesId:string,token:string){return supabaseGet<Chapter[]>(`chapters?select=*&series_id=eq.${encodeURIComponent(seriesId)}&order=sort_order.desc.nullslast,chapter_number.desc`,token)}
 export async function getAllAdminChapters(token:string){
   return supabaseGet<Chapter[]>('chapters?select=id,series_id,chapter_number,is_published,published_at,sort_order,created_at,updated_at',token);

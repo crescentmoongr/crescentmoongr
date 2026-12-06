@@ -7,7 +7,7 @@ type Database={prepare(sql:string):Statement;batch(stmts:Statement[]):Promise<an
 const binding=():Database|undefined=>env.CRESCENT_DB;
 export const d1Bound=()=>Boolean(binding());
 // Bounded fallback freshness; pages never authorize access on their own.
-export const TTL:Record<D1Group,number>={series:900,chapters:60,authors:1800,genres:1800,tags:1800,pages:1800};
+export const TTL:Record<D1Group,number>={series:3600,chapters:1800,authors:21600,genres:21600,tags:21600,pages:86400};
 const EMPTY_KEY='all';
 const busySQL='NOT EXISTS (SELECT 1 FROM cm_replica_writers w WHERE w.group_name=s.group_name)';
 const stmt=(db:Database,sql:string,...params:any[])=>db.prepare(sql).bind(...params);
@@ -60,9 +60,9 @@ export async function finishD1Write(lock:{id:string;groups:D1Group[]}|null){
     stmt(db,'DELETE FROM cm_replica_writers WHERE group_name=? AND writer_id=?',group,lock.id)
   ]))}catch{/* Writer remains: affected group stays on Supabase until operator recovery. */}
 }
-type Manifest={epoch:number;row_count:number;expires_at:number};
+type Manifest={epoch:number;row_count:number;expires_at:number;saved_at:number};
 async function getManifest(db:Database,group:D1Group,key:string){
-  return stmt(db,`SELECT m.epoch,m.row_count,m.expires_at FROM cm_replica_manifest m
+  return stmt(db,`SELECT m.epoch,m.row_count,m.expires_at,m.saved_at FROM cm_replica_manifest m
     JOIN cm_replica_state s ON s.group_name=m.group_name AND s.epoch=m.epoch
     WHERE m.group_name=? AND m.cache_key=? AND s.enabled=1 AND m.expires_at>? AND ${busySQL}`,
     group,key,Date.now()).first<Manifest>();
@@ -79,27 +79,53 @@ function encodeRows(rows:Item[]){
     return {id,ordinal:i,parent:row.series_id??row.chapter_id??null,json};
   });
 }
-// One D1 batch: replace complete dataset and publish manifest atomically.
-// Guarded by epoch and absence of source writers. No partial snapshot becomes visible.
-async function storeRows(db:Database,group:D1Group,key:string,epoch:number,rows:Item[],allowDisabled=false,ttl=TTL[group]){
+// Refresh lease uses the existing writer table under a separate namespace. It is
+// never an admin/source write fence. A crashed refresher expires automatically.
+const LEASE_MS=120_000;
+type Lease={name:string;token:number};
+const leaseClock=()=>Date.now()*1024;
+async function claimRefresh(db:Database,group:D1Group,key:string):Promise<Lease|null>{
+  const name='@refresh:'+group+':'+key;
+  const token=leaseClock()+crypto.getRandomValues(new Uint16Array(1))[0]%1024;
+  const r=await stmt(db,`INSERT INTO cm_replica_writers(group_name,writer_id,created_at)
+    VALUES(?,'lease',?) ON CONFLICT(group_name,writer_id) DO UPDATE SET created_at=excluded.created_at
+    WHERE cm_replica_writers.created_at<?`,name,token,leaseClock()-LEASE_MS*1024).run();
+  return r.meta?.changes===1?{name,token}:null;
+}
+async function releaseRefresh(db:Database,lease:Lease){
+  try{await stmt(db,"DELETE FROM cm_replica_writers WHERE group_name=? AND writer_id='lease' AND created_at=?",lease.name,lease.token).run()}catch{/* expires automatically */}
+}
+// Compute a diff, then publish the manifest and all changed/deleted rows in one
+// atomic batch. Existing epochs stay indexed; an actual admin edit fences the
+// old epoch, so its surviving rows need to be retagged on the next refresh.
+async function storeRows(db:Database,group:D1Group,key:string,epoch:number,rows:Item[],allowDisabled=false,expiresAt=Date.now()+TTL[group]*1000,lease?:Lease){
   const data=encodeRows(rows);
   if(data.reduce((n,r)=>n+new TextEncoder().encode(r.json).byteLength,0)>16*1024*1024)throw Error("Dữ liệu quá lớn cho một lượt đồng bộ.");
-  const guard=`EXISTS(SELECT 1 FROM cm_replica_state s WHERE s.group_name=? AND s.epoch=? ${allowDisabled?'':'AND s.enabled=1'} AND ${busySQL})`;
-  const can=[group,epoch];
-  const writes:Statement[]=[
-    stmt(db,`DELETE FROM cm_replica_rows WHERE group_name=? AND cache_key=? AND ${guard}`,group,key,...can),
-    stmt(db,`DELETE FROM cm_replica_manifest WHERE group_name=? AND cache_key=? AND ${guard}`,group,key,...can)
-  ];
-  // Group small INSERTs: 7 bound parameters per row; 12 rows < D1 limit of 100.
-  for(let i=0;i<data.length;i+=12){
-    const part=data.slice(i,i+12);
+  const existing=await stmt(db,'SELECT row_id,epoch,ordinal,parent_id,json FROM cm_replica_rows WHERE group_name=? AND cache_key=?',group,key).all<{row_id:string;epoch:number;ordinal:number;parent_id:string|null;json:string}>();
+  const old=new Map(existing.results.map(r=>[r.row_id,r]));
+  const changed=data.filter(r=>{
+    const prev=old.get(r.id);
+    old.delete(r.id);
+    return !prev||prev.epoch!==epoch||prev.ordinal!==r.ordinal||prev.parent_id!==r.parent||prev.json!==r.json;
+  });
+  const removed=[...old.keys()];
+  const guard=`EXISTS(SELECT 1 FROM cm_replica_state s WHERE s.group_name=? AND s.epoch=? ${allowDisabled?'':'AND s.enabled=1'} AND ${busySQL})${lease?" AND EXISTS(SELECT 1 FROM cm_replica_writers WHERE group_name=? AND writer_id='lease' AND created_at=? AND created_at>?)":''}`;
+  const can=[group,epoch,...(lease?[lease.name,lease.token,leaseClock()-LEASE_MS*1024]:[])];
+  const writes:Statement[]=[];
+  for(let i=0;i<removed.length;i+=80){
+    const part=removed.slice(i,i+80);
+    writes.push(stmt(db,`DELETE FROM cm_replica_rows WHERE group_name=? AND cache_key=? AND row_id IN (${part.map(()=>'?').join(',')}) AND ${guard}`,group,key,...part,...can));
+  }
+  for(let i=0;i<changed.length;i+=12){
+    const part=changed.slice(i,i+12);
     const values=part.flatMap(r=>[group,key,epoch,r.id,r.ordinal,r.parent,r.json]);
     const select=part.map(()=>'(?,?,?,?,?,?,?)').join(',');
-    writes.push(stmt(db,`INSERT INTO cm_replica_rows(group_name,cache_key,epoch,row_id,ordinal,parent_id,json) SELECT * FROM (VALUES ${select}) WHERE ${guard}`,...values,...can));
+    writes.push(stmt(db,`INSERT INTO cm_replica_rows(group_name,cache_key,epoch,row_id,ordinal,parent_id,json) SELECT * FROM (VALUES ${select}) WHERE ${guard}
+      ON CONFLICT(group_name,cache_key,row_id) DO UPDATE SET epoch=excluded.epoch,ordinal=excluded.ordinal,parent_id=excluded.parent_id,json=excluded.json`,...values,...can));
   }
   writes.push(stmt(db,`INSERT INTO cm_replica_manifest(group_name,cache_key,epoch,row_count,expires_at,saved_at)
-    SELECT ?,?,?,?,?,? WHERE ${guard}`,group,key,epoch,data.length,Date.now()+ttl*1000,Date.now(),...can));
-  // One batch is transactional. Cap extremely large dataset writes; fall back rather than exceed Worker limits.
+    SELECT ?,?,?,?,?,? WHERE ${guard}
+    ON CONFLICT(group_name,cache_key) DO UPDATE SET epoch=excluded.epoch,row_count=excluded.row_count,expires_at=excluded.expires_at,saved_at=excluded.saved_at`,group,key,epoch,data.length,expiresAt,Date.now(),...can));
   if(writes.length>800)throw Error('Danh mục quá lớn cho một lượt đồng bộ; vẫn dùng Supabase.');
   const result=await db.batch(writes);
   return result.at(-1)?.meta?.changes===1;
@@ -114,27 +140,40 @@ async function readRows<T>(db:Database,group:D1Group,key:string,parent?:string):
     ${parent===undefined?'':'AND r.parent_id=?'} ORDER BY r.ordinal`,group,key,manifest.epoch,Date.now(),...(parent===undefined?[]:[parent])).all<{json:string}>();
   // Verify state after read for empty subsets / concurrent invalidation.
   const after=await getManifest(db,group,key);
-  if(!after||after.epoch!==manifest.epoch||after.row_count!==manifest.row_count)return null;
+  if(!after||after.epoch!==manifest.epoch||after.row_count!==manifest.row_count||after.saved_at!==manifest.saved_at)return null;
   if(parent===undefined&&rows.results.length!==manifest.row_count)return null;
   return rows.results.map(r=>JSON.parse(r.json) as T);
 }
 // Only explicitly allowlisted callers pass public projections. Anonymous Supabase fetch
 // fills on miss; a failure never persists a fake empty data set.
-export async function d1Read<T extends Item>(group:D1Group,load:()=>Promise<T[]>,options:{key?:string;parent?:string;fallback?:()=>Promise<T[]>}={}):Promise<T[]>{
+export async function d1Read<T extends Item>(group:D1Group,load:()=>Promise<T[]>,options:{key?:string;parent?:string;fallback?:()=>Promise<T[]>;expiry?:()=>Promise<number>}={}):Promise<T[]>{
   const db=binding(),key=options.key??EMPTY_KEY;
   const fallback=options.fallback??load;
   if(!db)return fallback();
-  let s:State|null;
+  let lease:Lease|null=null;
   try{
     const hit=await readRows<T>(db,group,key,options.parent);
     if(hit!==null)return hit;
-    s=await state(db,group);
+    const s=await state(db,group);
     if(!s?.enabled||s.busy)return fallback();
+    lease=await claimRefresh(db,group,key);
+    if(!lease){
+      // Another request is refreshing; never duplicate its write or wait on
+      // a cross-request I/O promise. The existing source fallback stays live.
+      const ready=await readRows<T>(db,group,key,options.parent);
+      return ready!==null?ready:fallback();
+    }
+    const ready=await readRows<T>(db,group,key,options.parent);
+    if(ready!==null)return ready;
+    const current=await state(db,group);
+    if(!current?.enabled||current.busy)return fallback();
+    // Without a trustworthy schedule, preserve the original 60-second chapter TTL.
+    const expiresAt=options.expiry?await options.expiry():Date.now()+(group==='chapters'?60:TTL[group])*1000;
+    const data=await load();
+    try{if(!await storeRows(db,group,key,current.epoch,data,false,expiresAt,lease))return fallback()}catch{/* Original data still works */}
+    return options.parent===undefined?data:data.filter(r=>String(r.series_id??r.chapter_id??'')===options.parent);
   }catch{return fallback()}
-  let data:T[];
-  try{data=await load()}catch{return fallback()}
-  try{await storeRows(db,group,key,s.epoch,data)}catch{/* Original data still works */}
-  return options.parent===undefined?data:data.filter(r=>String(r.series_id??r.chapter_id??'')===options.parent);
+  finally{if(lease)await releaseRefresh(db,lease)}
 }
 // Read an existing page mapping only. Never fetch/serve a page from this without a live
 // Supabase authorization and reference check in the image endpoint.
@@ -151,7 +190,7 @@ export async function findD1Page(chapterId:string,pageId:string):Promise<string|
 }
 // Verify a whole dataset byte-for-byte before enabling its group. The source is never
 // written. Concurrent edits bump the epoch; activation then fails safely.
-export async function enableD1Group(group:D1Group,load:()=>Promise<Item[]>){
+export async function enableD1Group(group:D1Group,load:()=>Promise<Item[]>,expiry?:()=>Promise<number>){
   const db=binding();if(!db)throw Error('Thiếu binding CRESCENT_DB.');
   let s=await state(db,group);
   if(!s||s.busy)throw Error('Chưa có schema hoặc đang có thay đổi nguồn. Thử lại sau.');
@@ -166,8 +205,9 @@ export async function enableD1Group(group:D1Group,load:()=>Promise<Item[]>){
     if(r.meta?.changes!==1)throw Error('Dữ liệu nguồn vừa thay đổi. Thử lại.');
     return {count:0,lazy:true};
   }
+  const expiresAt=expiry?await expiry():Date.now()+(group==='chapters'?60:TTL[group])*1000;
   const data=await load();
-  if(!await storeRows(db,group,EMPTY_KEY,s.epoch,data,true))throw Error('Dữ liệu nguồn vừa thay đổi. Thử lại.');
+  if(!await storeRows(db,group,EMPTY_KEY,s.epoch,data,true,expiresAt))throw Error('Dữ liệu nguồn vừa thay đổi. Thử lại.');
   const rows=await stmt(db,'SELECT json FROM cm_replica_rows WHERE group_name=? AND cache_key=? AND epoch=? ORDER BY ordinal',group,EMPTY_KEY,s.epoch).all<{json:string}>();
   if(rows.results.length!==data.length||rows.results.some((r,i)=>r.json!==JSON.stringify(data[i])))throw Error('Đối chiếu D1 chưa khớp; chưa bật đọc.');
   const r=await stmt(db,`UPDATE cm_replica_state AS s SET enabled=1,verified_at=? WHERE group_name=? AND epoch=? AND ${busySQL}`,Date.now(),group,s.epoch).run();

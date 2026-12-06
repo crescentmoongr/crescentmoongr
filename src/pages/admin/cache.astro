@@ -50,7 +50,7 @@ const error=Astro.url.searchParams.get('error');
           {g.busy&&<button class="button" type="submit" name="action" value="reset" onclick="return confirm('Chỉ khôi phục khi không còn thao tác sửa dữ liệu nào; khóa dưới 10 phút sẽ được giữ lại.')">Khôi phục khóa cũ</button>}
         </form>
       </div>)}
-      <p class="meta">Nếu bản sao hết hạn hoặc bị lỗi, website đọc nguồn cũ. Sửa dữ liệu bằng Admin sẽ vô hiệu hóa bản sao liên quan. Không xóa dữ liệu gốc.</p>
+      <p class="meta">V13.48: chỉ ghi lại dòng thay đổi khi làm mới; dữ liệu không đổi chỉ gia hạn cache. Chapter tối đa 30 phút (tự hết hạn khi đến giờ đăng), truyện 1 giờ, tác giả/thể loại/tag 6 giờ, trang ảnh 24 giờ. Sửa bằng Admin sẽ làm mới bản sao liên quan. Khi D1 lỗi, website đọc nguồn cũ. Không xóa dữ liệu gốc.</p>
     </section>
     <section class="admin-card admin-wide">
       <h2>Cloudflare D1 — Cảm xúc / Yêu thích</h2>

@@ -1,6 +1,6 @@
 import type { APIRoute } from 'astro';
 import { requireAdminSession } from '../../../../lib/auth';
-import { loadD1Catalog } from '../../../../lib/supabase';
+import { loadD1Catalog, chapterReplicaExpiry } from '../../../../lib/supabase';
 import { D1_GROUPS, type D1Group, enableD1Group, disableD1Group, resetD1Group } from '../../../../lib/d1Replica';
 export const prerender=false;
 export const POST:APIRoute=async({request,cookies,redirect})=>{
@@ -12,7 +12,7 @@ export const POST:APIRoute=async({request,cookies,redirect})=>{
   try{
     let message='Đã tắt đọc D1 cho nhóm này. Supabase vẫn nguyên vẹn.';
     if(action==='enable'){
-      const r=await enableD1Group(group,()=>loadD1Catalog(group));
+      const r=await enableD1Group(group,()=>loadD1Catalog(group),group==='chapters'?chapterReplicaExpiry:undefined);
       message=r.lazy?'Đã bật sao chép trang ảnh theo từng chapter.':'Đã đối chiếu và bật D1: '+r.count+' dòng.';
     }else if(action==='reset'){await resetD1Group(group);message='Đã tắt nhóm và xóa khóa cũ hơn 10 phút (nếu có).';}
     else await disableD1Group(group);
