@@ -18,6 +18,7 @@ registerHooks({
   resolve(specifier, context, next){
     if(specifier==='cloudflare:workers')return {url:'data:text/javascript,export%20const%20env%3DglobalThis.mockCloudflareEnv',shortCircuit:true};
     if(specifier==='./kvCache')return next('./kvCache.ts',context);
+    if(specifier==='./d1Views')return next('./d1Views.ts',context);
     if(specifier==='./d1Replica')return next('./d1Replica.ts',context);
     if(specifier==='./d1Reactions')return next('./d1Reactions.ts',context);
     return next(specifier,context);
@@ -108,4 +109,26 @@ test('D1 migration reads anonymous public rows only and rejects truncated respon
     malformed=true;
     await assert.rejects(db.loadD1Catalog('series'));
   }finally{globalThis.fetch=original}
+});
+
+test('next scheduled chapter caps TTL; no schedule uses 30m; missing key or failed source uses 60s',async()=>{
+  const original=globalThis.fetch;
+  let next=Date.now()+300000;
+  try{
+    globalThis.fetch=async(input,options)=>{
+      const u=new URL(input);
+      assert.equal(options.headers.Authorization,'Bearer service-test-key');
+      assert.equal(u.searchParams.get('select'),'published_at');
+      assert.equal(u.searchParams.get('order'),'published_at.asc');
+      assert.equal(u.searchParams.get('limit'),'1');
+      return Response.json(next?[{published_at:new Date(next).toISOString()}]:[]);
+    };
+    assert.equal(await db.chapterReplicaExpiry(),next);
+    next=0;
+    const t=Date.now();assert.ok(Math.abs(await db.chapterReplicaExpiry()-t-1800000)<1000);
+    globalThis.fetch=async()=>new Response('error',{status:503});
+    assert.ok(Math.abs(await db.chapterReplicaExpiry()-Date.now()-60000)<1000);
+    delete globalThis.mockCloudflareEnv.SUPABASE_SERVICE_ROLE_KEY;
+    assert.ok(Math.abs(await db.chapterReplicaExpiry()-Date.now()-60000)<1000);
+  }finally{globalThis.fetch=original;globalThis.mockCloudflareEnv.SUPABASE_SERVICE_ROLE_KEY='service-test-key'}
 });

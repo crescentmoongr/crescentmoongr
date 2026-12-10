@@ -188,6 +188,17 @@ export async function findD1Page(chapterId:string,pageId:string):Promise<string|
     return p&&String(p.chapter_id)===chapterId&&String(p.id)===pageId&&typeof p.object_key==='string'?p.object_key:null;
   }catch{return null}
 }
+// Positive lookup only: public catalog metadata, never an access grant.
+export async function findD1ChapterSeries(chapterId:string):Promise<string|null>{
+  const db=binding();if(!db)return null;
+  try{
+    const row=await stmt(db,`SELECT r.parent_id AS series_id FROM cm_replica_rows r
+      JOIN cm_replica_manifest m ON m.group_name=r.group_name AND m.cache_key=r.cache_key AND m.epoch=r.epoch
+      JOIN cm_replica_state s ON s.group_name=r.group_name AND s.epoch=r.epoch
+      WHERE r.group_name='chapters' AND r.cache_key='all' AND r.row_id=? AND s.enabled=1 AND m.expires_at>? AND ${busySQL}`,chapterId,Date.now()).first<{series_id:string}>();
+    return row?.series_id||null;
+  }catch{return null}
+}
 // Verify a whole dataset byte-for-byte before enabling its group. The source is never
 // written. Concurrent edits bump the epoch; activation then fails safely.
 export async function enableD1Group(group:D1Group,load:()=>Promise<Item[]>,expiry?:()=>Promise<number>){

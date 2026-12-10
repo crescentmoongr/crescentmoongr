@@ -4,6 +4,7 @@ import AdminSidebar from '../../components/AdminSidebar.astro';
 import { requireAdminSession } from '../../lib/auth';
 import { hasPublicKV, publicSettingStatus } from '../../lib/supabase';
 import { d1Status } from '../../lib/d1Replica';
+import {viewStatus} from '../../lib/d1Views';
 import { reactionStatuses } from '../../lib/d1Reactions';
 export const prerender=false;
 const admin=await requireAdminSession(Astro.cookies);
@@ -11,6 +12,7 @@ if(!admin)return Astro.redirect('/login?next=%2Fadmin%2Fcache');
 const connected=hasPublicKV();
 const d1=await d1Status();
 const reactions=await reactionStatuses();
+const views=await viewStatus();
 const groups:Record<string,string>={series:"Danh mục truyện",chapters:"Danh sách chapter",authors:"Tác giả",genres:"Thể loại",tags:"Tag",pages:"Thông tin trang ảnh (R2)"};
 const statuses=await publicSettingStatus();
 const labels:Record<string,string>={
@@ -65,6 +67,19 @@ const error=Astro.url.searchParams.get('error');
         </form>
       </div>)}
       <p class="meta">Mỗi lần tối đa 300 lượt. Sau khi chuyển, dữ liệu mới chỉ lưu ở D1; không tự fallback về bản gốc cũ nếu D1 lỗi. Không bỏ binding hoặc rollback source cũ sau khi kích hoạt.</p>
+    </section>
+    <section class="admin-card admin-wide">
+      <h2>Cloudflare D1 — Lượt xem / Thống kê</h2>
+      <p class="meta">Chuyển tổng lượt xem từng chapter, thống kê truyện theo tháng và bộ đếm website. Giữ nguyên lịch sử đọc cá nhân, cảm xúc, yêu thích và dữ liệu cũ ở Supabase.</p>
+      {!views?<div class="notice error">Chưa có schema D1 v13.49 hoặc binding đang lỗi. Chạy SQL mới trước khi chuyển.</div>:<>
+        <div class:list={['notice',views.phase==='active'?'success':'']}>{views.phase==='active'?'Đang đọc và ghi D1':views.phase==='off'?'Đang dùng Supabase':'Đang chuyển / tạm ngưng đếm lượt xem'}</div>
+        <p class="meta">Đã đối chiếu {views.copied} / {views.expected??'…'} dòng thống kê.</p>
+        {views.phase!=='active'&&<form method="POST" action="/api/admin/cache/views">
+          {views.phase!=='aborting'&&<button class="button" type="submit" name="action" value="advance" onclick={views.phase==='off'?"return confirm('Đã sao lưu và chạy cả SQL D1 + Supabase v13.49 chưa? Lượt xem tạm ngừng ghi đến khi hoàn tất.')":undefined}>{views.phase==='off'?'Bắt đầu chuyển lượt xem':'Tiếp tục đồng bộ'}</button>}
+          {views.phase!=='off'&&<button class="button secondary" type="submit" name="action" value="cancel" onclick="return confirm('Hủy chuyển và mở lại ghi Supabase?')">Hủy chuyển</button>}
+        </form>}
+      </>}
+      <p class="meta">Mỗi lần tối đa 100 dòng. Chuyển xong không cần đồng bộ lại. Không xóa bảng cũ, bỏ binding D1 hoặc rollback source cũ sau kích hoạt. Nếu D1 lỗi, không tự ghi về số liệu cũ.</p>
     </section></div>
   </div>
 </BaseLayout>

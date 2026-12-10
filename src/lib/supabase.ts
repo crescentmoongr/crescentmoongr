@@ -1,4 +1,5 @@
 import { env } from 'cloudflare:workers';
+import {viewState,d1ChapterStats} from './d1Views';
 import { reactionState, readD1Reactions, toggleD1Reaction, d1FavoriteList, d1FavoriteCounts } from './d1Reactions';
 import { d1Read, beginD1Write, finishD1Write, TTL, type D1Group } from './d1Replica';
 import { readReplica, writeReplica, forgetReplica, replicaPresent, type PublicKV } from './kvCache';
@@ -218,10 +219,12 @@ export async function getMyHistory(userId:string,token:string){
 export type ChapterStat = { chapter_id:string; view_count:number; updated_at:string };
 export async function getChapterStats(chapterIds:string[], token?:string){
   if(!chapterIds.length) return [] as ChapterStat[];
+  if((await viewState()).phase==='active')return d1ChapterStats(chapterIds);
   const ids=chapterIds.map(encodeURIComponent).join(',');
   return supabaseGet<ChapterStat[]>(`chapter_stats?select=*&chapter_id=in.(${ids})`,token);
 }
 export async function getAllChapterStats(token?:string){
+  if((await viewState()).phase==='active')return token?d1ChapterStats():cached('stats:d1:all',180,()=>d1ChapterStats());
   const load=()=>supabaseGet<ChapterStat[]>('chapter_stats?select=chapter_id,view_count,updated_at',token);return token?load():cached('stats:all',180,load);
 }
 export function chapterAdminStatus(ch:Chapter){

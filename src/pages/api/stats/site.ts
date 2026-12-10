@@ -1,5 +1,6 @@
 import type { APIRoute } from 'astro';
 import { env } from 'cloudflare:workers';
+import {viewState,siteViews} from '../../../lib/d1Views';
 
 export const prerender=false;
 
@@ -21,11 +22,16 @@ const response=(data:any)=>new Response(JSON.stringify(data||{today:0,month:0,to
 });
 
 export const POST:APIRoute=async()=>{
-  try{return response(await supabaseRpc('track_site_view'))}
+  try{
+    const state=await viewState();
+    if(state.phase==='active')return response(await siteViews(true));
+    if(state.phase!=='off')return new Response('View migration in progress',{status:503});
+    return response(await supabaseRpc('track_site_view'))
+  }
   catch(err){console.error('[SiteStats] track failed',err);return new Response('Stats unavailable',{status:503})}
 };
 
 export const GET:APIRoute=async()=>{
-  try{return response(await supabaseRpc('get_site_view_stats'))}
+  try{return response((await viewState()).phase==='active'?await siteViews(false):await supabaseRpc('get_site_view_stats'))}
   catch(err){console.error('[SiteStats] read failed',err);return new Response('Stats unavailable',{status:503})}
 };
