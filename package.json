@@ -9,10 +9,10 @@
     "deploy": "node scripts/deploy-with-runtime-secrets.mjs"
   },
   "dependencies": {
-    "@astrojs/cloudflare": "latest",
-    "astro": "latest"
+    "@astrojs/cloudflare": "14.4.10",
+    "astro": "7.4.14"
   },
   "devDependencies": {
-    "wrangler": "latest"
+    "wrangler": "4.171.0"
   }
 }
