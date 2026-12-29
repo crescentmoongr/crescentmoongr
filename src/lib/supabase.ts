@@ -132,6 +132,20 @@ export async function getSeriesList(live=false){const load=()=>supabaseGet<Serie
 export async function getNewestSeries(){return (await d1Read<Series>('series',()=>loadD1Catalog('series'),{fallback:()=>cached('series:newest',90,()=>supabaseGet<Series[]>('series?select=*&is_published=eq.true&order=created_at.desc'))})).sort((a,b)=>dateDesc(a.created_at,b.created_at))}
 export async function getAdminSeriesList(token:string){return supabaseGet<Series[]>('series?select=*&order=updated_at.desc',token)}
 export async function getSeriesBySlug(slug:string){const r=await supabaseGet<Series[]>(`series?select=*&slug=eq.${encodeURIComponent(slug)}&is_published=eq.true&limit=1`); return r[0]??null}
+export type ReaderSeries=Pick<Series,'id'|'slug'|'title'|'cover_key'|'type'|'access_type'>;
+export async function getReaderSeriesBySlug(slug:string){
+  const r=await supabaseGet<ReaderSeries[]>(`series?select=id,slug,title,cover_key,type,access_type&slug=eq.${encodeURIComponent(slug)}&is_published=eq.true&limit=1`);
+  return r[0]??null;
+}
+export async function getReaderSeriesById(id:string){
+  const r=await supabaseGet<ReaderSeries[]>(`series?select=id,slug,title,cover_key,type,access_type&id=eq.${encodeURIComponent(id)}&is_published=eq.true&limit=1`);
+  return r[0]??null;
+}
+export async function getReaderChapterById(id:string,seriesId:string){
+  const now=encodeURIComponent(new Date().toISOString());
+  const r=await supabaseGet<{id:string}[]>(`chapters?select=id&id=eq.${encodeURIComponent(id)}&series_id=eq.${encodeURIComponent(seriesId)}&is_published=eq.true&or=(published_at.is.null,published_at.lte.${now})&limit=1`);
+  return r[0]??null;
+}
 export async function getSeriesById(id:string){const r=await supabaseGet<Series[]>(`series?select=*&id=eq.${encodeURIComponent(id)}&is_published=eq.true&limit=1`); return r[0]??null}
 // These are deliberately NOT KV-cached: publication and ownership checks stay live.
 export async function isPublishedSeries(id:string){const r=await supabaseGet<{id:string}[]>(`series?select=id&id=eq.${encodeURIComponent(id)}&is_published=eq.true&limit=1`);return !!r[0]}
@@ -144,7 +158,7 @@ export async function getAllAdminChapters(token:string){
   return supabaseGet<Chapter[]>('chapters?select=id,series_id,chapter_number,is_published,published_at,sort_order,created_at,updated_at',token);
 }
 
-export async function getChapter(seriesId:string,n:string){const now=encodeURIComponent(new Date().toISOString()); const r=await supabaseGet<Chapter[]>(`chapters?select=id,series_id,chapter_number,title,access_type,is_published,published_at,sort_order,content_html,created_at,updated_at&series_id=eq.${encodeURIComponent(seriesId)}&chapter_number=eq.${encodeURIComponent(n)}&is_published=eq.true&or=(published_at.is.null,published_at.lte.${now})&limit=1`);return r[0]??null}
+export async function getChapter(seriesId:string,n:string,includeContent=true){const now=encodeURIComponent(new Date().toISOString()); const r=await supabaseGet<Chapter[]>(`chapters?select=id,series_id,chapter_number,title,access_type,is_published,published_at,sort_order,${includeContent?'content_html,':''}created_at,updated_at&series_id=eq.${encodeURIComponent(seriesId)}&chapter_number=eq.${encodeURIComponent(n)}&is_published=eq.true&or=(published_at.is.null,published_at.lte.${now})&limit=1`);return r[0]??null}
 export async function getAdminChapter(id:string,token:string){const r=await supabaseGet<Chapter[]>(`chapters?select=*&id=eq.${encodeURIComponent(id)}&limit=1`,token);return r[0]??null}
 export async function getPublicChapterById(id:string,token?:string){
   const now=encodeURIComponent(new Date().toISOString());
@@ -155,6 +169,10 @@ export async function getPublicChapterById(id:string,token?:string){
   return r[0]??null;
 }
 export async function getPublicChapterPages(chapterId:string){const path=`chapter_pages?select=id,chapter_id,page_number,object_key,created_at&chapter_id=eq.${encodeURIComponent(chapterId)}&order=page_number.asc,id.asc`;return d1Read<ChapterPage>('pages',()=>catalogRows<ChapterPage>(path),{key:chapterId,fallback:()=>supabaseGet<ChapterPage[]>(path)})}
+// Exact paginated source snapshot, used only for cold cache/verification fallback.
+export async function getLiveReaderPages(chapterId:string){
+  return catalogRows<ChapterPage>(`chapter_pages?select=id,chapter_id,page_number,object_key,created_at&chapter_id=eq.${encodeURIComponent(chapterId)}&order=page_number.asc,id.asc`);
+}
 export async function getAdminChapterPages(chapterId:string,token:string){return supabaseGet<ChapterPage[]>(`chapter_pages?select=*&chapter_id=eq.${encodeURIComponent(chapterId)}&order=page_number.asc`,token)}
 export const statusLabel=(s:Series['status'])=>({ongoing:'Đang tiến hành',completed:'Hoàn thành',hiatus:'Tạm ngưng',dropped:'Drop',upcoming:'Sắp ra mắt'} as any)[s]??s;
 export const accessLabel=(a:Chapter['access_type'])=>({public:'Public',password:'🔒 Mật khẩu',member:'🔒 Thành viên'} as any)[a]??a;

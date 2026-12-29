@@ -44,7 +44,7 @@ const error=Astro.url.searchParams.get('error');
       <div class:list={['notice',d1.schema?'success':'error']}>{!d1.bound?'Chưa gắn CRESCENT_DB.':!d1.schema?'Đã gắn D1 nhưng chưa có schema hoặc D1 đang lỗi.':'D1 đã sẵn sàng.'}</div>
       {d1.groups.map(g=><div style="padding:12px 0;border-bottom:1px solid var(--border,#ddd)">
         <strong>{groups[g.group_name]}</strong> — {g.busy?'Đang cập nhật / chờ khôi phục':g.enabled?'Đang ưu tiên D1':'Dùng Supabase / KV'}
-        <p class="meta">Bản sao còn hiệu lực: {g.rows_count} dòng / {g.datasets} tập dữ liệu. {g.group_name==='pages'?'Sao chép dần khi độc giả mở chapter.':''}</p>
+        <p class="meta">Bản sao còn hiệu lực: {g.rows_count} dòng / {g.datasets} tập dữ liệu. {g.group_name==='pages'?'Sao chép dần khi độc giả mở chapter; URL ảnh 5 phút được đối chiếu theo chapter rồi đọc trực tiếp từ D1.':''}</p>
         <form method="POST" action="/api/admin/cache/d1" style="display:flex;gap:8px;flex-wrap:wrap">
           <input type="hidden" name="group" value={g.group_name}/>
           <button class="button" type="submit" name="action" value="enable" disabled={!!g.enabled||!!g.busy}>Đồng bộ và bật</button>
@@ -52,7 +52,7 @@ const error=Astro.url.searchParams.get('error');
           {g.busy&&<button class="button" type="submit" name="action" value="reset" onclick="return confirm('Chỉ khôi phục khi không còn thao tác sửa dữ liệu nào; khóa dưới 10 phút sẽ được giữ lại.')">Khôi phục khóa cũ</button>}
         </form>
       </div>)}
-      <p class="meta">V13.48: chỉ ghi lại dòng thay đổi khi làm mới; dữ liệu không đổi chỉ gia hạn cache. Chapter tối đa 30 phút (tự hết hạn khi đến giờ đăng), truyện 1 giờ, tác giả/thể loại/tag 6 giờ, trang ảnh 24 giờ. Sửa bằng Admin sẽ làm mới bản sao liên quan. Khi D1 lỗi, website đọc nguồn cũ. Không xóa dữ liệu gốc.</p>
+      <p class="meta">V13.48: chỉ ghi lại dòng thay đổi khi làm mới; dữ liệu không đổi chỉ gia hạn cache. Chapter tối đa 30 phút (tự hết hạn khi đến giờ đăng), truyện 1 giờ, tác giả/thể loại/tag 6 giờ, trang ảnh 24 giờ. Sửa bằng Admin sẽ làm mới bản sao liên quan. Khi D1 lỗi, website đọc nguồn cũ. Không xóa dữ liệu gốc. V13.52: bật nhóm Thông tin trang ảnh để giảm truy vấn ảnh Supabase; không cần đồng bộ lại các nhóm đã bật. Trước khi sửa trực tiếp dữ liệu ảnh/truyện ở Supabase, hãy tắt nhóm trang ảnh.</p>
     </section>
     <section class="admin-card admin-wide">
       <h2>Cloudflare D1 — Cảm xúc / Yêu thích</h2>

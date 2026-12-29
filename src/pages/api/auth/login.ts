@@ -1,5 +1,6 @@
 import type { APIRoute } from 'astro';
 import { signInWithPassword, setAuthCookies, getSession } from '../../../lib/auth';
+import { clearReaderSession } from '../../../lib/readerSecurity';
 export const prerender = false;
 
 // Translate known Supabase credential failures without exposing raw backend messages.
@@ -28,6 +29,7 @@ export const POST: APIRoute = async ({ request, cookies, redirect }) => {
     await setAuthCookies(cookies, auth);
     const session = await getSession(cookies);
     if (!session) throw new Error('Không thể tạo phiên đăng nhập.');
+    clearReaderSession(cookies);
     if (!String(session.user.username||'').trim()) return redirect('/');
     return redirect(next || (session.user.role === 'admin' ? '/admin' : '/account'));
   } catch (error: any) {

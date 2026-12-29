@@ -1,4 +1,5 @@
 import { env } from 'cloudflare:workers';
+import type { ReaderPageGrant } from './d1Replica';
 
 const COOKIE = 'cm_reader_session';
 const UNLOCK_COOKIE_PREFIX = 'cm_unlock_';
@@ -28,7 +29,10 @@ function secretSeed() {
 }
 async function signingKey() {
   if (cachedKey) return cachedKey;
-  const raw = `crescent-reader-page-v2:${secretSeed()}`;
+  // A publishable Supabase key is public and must never sign D1 access grants.
+  const seed=String(env.READER_SIGNING_SECRET||env.SUPABASE_SERVICE_ROLE_KEY||'').trim();
+  if(!seed)throw Error('Thiếu secret ký URL ảnh (SUPABASE_SERVICE_ROLE_KEY).');
+  const raw = `crescent-reader-page-v3:${seed}`;
   cachedKey = await crypto.subtle.importKey('raw', new TextEncoder().encode(raw), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign','verify']);
   return cachedKey;
 }
@@ -81,17 +85,35 @@ export async function isSeriesUnlocked(cookies: any, seriesId: string) {
     );
   } catch { return false; }
 }
-export async function signPageUrl(pageId: number, seriesId: string, chapterId: string, sessionId: string, ttlSec = 300) {
-  // 0 is a permanent token marker; still HMAC-bound to the reader session.
-  const exp = 0;
-  const payload = `${pageId}.${seriesId}.${chapterId}.${sessionId}.${exp}`;
-  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', await signingKey(), new TextEncoder().encode(payload)));
-  return `/api/page/${pageId}?e=${exp}&s=${b64url(sig)}&c=${encodeURIComponent(chapterId)}&m=${encodeURIComponent(seriesId)}`;
+export const PAGE_URL_TTL=300;
+export function encodeReaderGrant(grant:ReaderPageGrant|null){
+  return grant?`d1:${grant.epoch}:${grant.savedAt}`:'live';
 }
-export async function verifyPageSignature(pageId: string, seriesId: string, chapterId: string, sessionId: string, exp: number, signature: string) {
-  if (!sessionId || !signature || !Number.isSafeInteger(exp) || exp < 0 || (exp !== 0 && (exp < Math.floor(Date.now()/1000) || exp > Math.floor(Date.now()/1000) + 600))) return false;
-  const payload = `${pageId}.${seriesId}.${chapterId}.${sessionId}.${exp}`;
-  try {
-    return await crypto.subtle.verify('HMAC', await signingKey(), decodeB64url(signature), new TextEncoder().encode(payload));
-  } catch { return false; }
+export function parseReaderGrant(value:string):ReaderPageGrant|null|undefined{
+  if(value==='live')return null;
+  const match=/^d1:(0|[1-9]\d*):([1-9]\d*)$/.exec(value);
+  if(!match)return undefined;
+  const epoch=Number(match[1]),savedAt=Number(match[2]);
+  return Number.isSafeInteger(epoch)&&Number.isSafeInteger(savedAt)?{epoch,savedAt}:undefined;
+}
+const pagePayload=(pageId:string,seriesId:string,chapterId:string,sessionId:string,exp:number,grant:string)=>
+  JSON.stringify([pageId,seriesId,chapterId,sessionId,exp,grant]);
+export async function signPageUrl(pageId:number,seriesId:string,chapterId:string,sessionId:string,grant:ReaderPageGrant|null=null){
+  const exp=Math.floor(Date.now()/1000)+PAGE_URL_TTL;
+  const g=encodeReaderGrant(grant);
+  const sig=new Uint8Array(await crypto.subtle.sign('HMAC',await signingKey(),
+    new TextEncoder().encode(pagePayload(String(pageId),seriesId,chapterId,sessionId,exp,g))));
+  return `/api/page/${pageId}?e=${exp}&s=${b64url(sig)}&c=${encodeURIComponent(chapterId)}&m=${encodeURIComponent(seriesId)}&g=${encodeURIComponent(g)}`;
+}
+export async function verifyPageSignature(pageId:string,seriesId:string,chapterId:string,sessionId:string,exp:number,signature:string,grant:string){
+  const now=Math.floor(Date.now()/1000);
+  if(!sessionId||!signature||!/^([1-9]\d*)$/.test(pageId)||!Number.isSafeInteger(Number(pageId))||
+    !Number.isSafeInteger(exp)||exp<=now||exp>now+PAGE_URL_TTL||parseReaderGrant(grant)===undefined)return false;
+  try{
+    return await crypto.subtle.verify('HMAC',await signingKey(),decodeB64url(signature),
+      new TextEncoder().encode(pagePayload(pageId,seriesId,chapterId,sessionId,exp,grant)));
+  }catch{return false}
+}
+export function clearReaderSession(cookies:any){
+  cookies.delete(COOKIE,{path:'/'});
 }

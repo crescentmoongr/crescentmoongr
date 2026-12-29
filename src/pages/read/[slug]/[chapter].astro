@@ -1,6 +1,8 @@
 ---
 import BaseLayout from '../../../layouts/BaseLayout.astro';
-import { getChapter,getSeriesBySlug,getPublicChapterPages,getChapters } from '../../../lib/supabase';
+import { getChapter,getReaderSeriesBySlug,getChapters } from '../../../lib/supabase';
+import { getReaderPageEpoch } from '../../../lib/d1Replica';
+import { loadReaderPageSet } from '../../../lib/readerPages';
 import { ensureReaderSession,isSeriesUnlocked,signPageUrl } from '../../../lib/readerSecurity';
 import { getSessionUser } from '../../../lib/auth';
 import { novelRichTextToHtml,commentRichTextToHtml } from '../../../lib/richText';
@@ -8,15 +10,17 @@ import {getSeriesComments,getCommentLikeStates,getCommentMemberRewards,getMyMemb
 import {getSession} from '../../../lib/auth';
 export const prerender=false;
 const {slug,chapter}=Astro.params; if(!slug||!chapter) return Astro.redirect('/');
-const series=await getSeriesBySlug(slug); const current=series?await getChapter(series.id,chapter):null; if(!series||!current) return new Response('Không tìm thấy chapter.',{status:404});
+const imageEpoch=await getReaderPageEpoch();
+const series=await getReaderSeriesBySlug(slug); const current=series?await getChapter(series.id,chapter,String(series.type||'').toLowerCase()==='novel'):null; if(!series||!current) return new Response('Không tìm thấy chapter.',{status:404});
 const readerSession=ensureReaderSession(Astro.cookies);
 let allowed=series.access_type==='public';
 if(series.access_type==='password') allowed=await isSeriesUnlocked(Astro.cookies,series.id);
 const accountUser=await getSessionUser(Astro.cookies);
 if(series.access_type==='member') allowed=!!accountUser;
 const isNovel=String(series.type||'').toLowerCase()==='novel';
-const pages=allowed&&!isNovel?await getPublicChapterPages(current.id):[];
-const rendered=allowed&&!isNovel?await Promise.all(pages.map(async pg=>({ ...pg, url:await signPageUrl(pg.id,series.id,current.id,readerSession) }))):[];
+const pageSet=allowed&&!isNovel?await loadReaderPageSet(series.id,current.id,series.access_type,imageEpoch):{pages:[],grant:null};
+const pages=pageSet.pages;
+const rendered=allowed&&!isNovel?await Promise.all(pages.map(async pg=>({ ...pg, url:await signPageUrl(pg.id,series.id,current.id,readerSession,pageSet.grant) }))):[];
 const novelHtml=allowed&&isNovel?novelRichTextToHtml(current.content_html):'';
 const unlockError=Astro.url.searchParams.get('unlock_error');
 
@@ -552,8 +556,17 @@ const loadPage=async(wrap)=>{
   let reason='unknown';
   try{
     for(let attempt=0;attempt<3;attempt++){
+      let attemptedSrc=canvas.dataset.src||'';
       try{
-        const src=canvas.dataset.src||'';if(!src)throw new Error('missing-url');
+        let src=canvas.dataset.src||'';if(!src)throw new Error('missing-url');
+        const exp=Number(new URL(src,location.origin).searchParams.get('e')||0);
+        if(!exp||exp<=Math.floor(Date.now()/1000)+10){
+          await refreshLinks();
+          src=canvas.dataset.src||'';
+          const nextExp=Number(new URL(src,location.origin).searchParams.get('e')||0);
+          if(!src||nextExp<=Math.floor(Date.now()/1000))throw new Error('missing-url');
+        }
+        attemptedSrc=src;
         const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),20000);
         let res;
         try{res=await fetch(src,{credentials:'same-origin',cache:'no-store',headers:{'X-Crescent-Reader':'1'},signal:controller.signal})}
@@ -580,7 +593,7 @@ const loadPage=async(wrap)=>{
         }
         if(attempt===2)break;
         if(/^HTTP_(401|403)_/.test(reason)||reason==='missing-url'){
-          try{await refreshLinks()}catch(e){
+          try{if(canvas.dataset.src===attemptedSrc||!canvas.dataset.src)await refreshLinks()}catch(e){
             const message=e instanceof Error?e.message:'unknown';
             console.warn('[Reader] refresh failed',message);
             reason+=' / REFRESH_FAILED';
@@ -598,7 +611,19 @@ const loadPage=async(wrap)=>{
         /decode|image-size/i.test(reason)?'DECODE':
         /canvas|context/i.test(reason)?reason.replace(/[^A-Za-z0-9_]/g,'_').slice(0,64):
         /fetch|network|load failed/i.test(reason)?'NETWORK':'OTHER';
-      loading.textContent='Không tải được ảnh ('+code+'). Vui lòng mở lại chapter nếu lỗi tiếp diễn.';
+      const message=document.createElement('span');
+      message.textContent='Không tải được ảnh ('+code+'). Vui lòng mở lại chapter nếu lỗi tiếp diễn.';
+      const retry=document.createElement('button');
+      retry.type='button';retry.className='button secondary reader-retry-button';
+      retry.textContent='Thử tải lại ảnh';
+      retry.addEventListener('click',()=>{
+        retry.disabled=true;
+        if(isMobileReader()){
+          if(!mobileQueue.includes(wrap))mobileQueue.push(wrap);
+          void processMobileQueue();
+        }else void loadPage(wrap);
+      });
+      loading.replaceChildren(message,retry);
     }
     console.error('[Reader] failed after 3 attempts',{page:wrap.dataset.pageId,reason},err);
   }finally{

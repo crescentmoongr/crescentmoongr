@@ -31,7 +31,7 @@ export function affectedD1Groups(path:string):D1Group[]{
   const table=path.split('?')[0];
   if(table==='series')return ['series','chapters','pages'];
   if(table==='chapters')return ['chapters','pages'];
-  if(table==='chapter_pages')return ['pages'];
+  if(table==='chapter_pages'||table==='series_passwords'||/^rpc\/admin_(set|clear)_series_password$/.test(table))return ['pages'];
   if(table==='authors'||/^rpc\/admin_(save|delete)_author$/.test(table))return ['authors','series'];
   if(table==='genres'||/^rpc\/admin_(save|delete)_genre$/.test(table))return ['genres','series'];
   if(table==='tags'||/^rpc\/admin_(save|delete)_tag$/.test(table))return ['tags','series'];
@@ -175,17 +175,65 @@ export async function d1Read<T extends Item>(group:D1Group,load:()=>Promise<T[]>
   }catch{return fallback()}
   finally{if(lease)await releaseRefresh(db,lease)}
 }
-// Read an existing page mapping only. Never fetch/serve a page from this without a live
-// Supabase authorization and reference check in the image endpoint.
-export async function findD1Page(chapterId:string,pageId:string):Promise<string|null>{
+// A grant is only minted after live chapter authorization and source mapping
+// verification. Both the state epoch and exact manifest revision are signed.
+export type ReaderPageGrant={epoch:number;savedAt:number};
+export async function getReaderPageEpoch():Promise<number|null>{
+  const db=binding();if(!db)return null;
+  try{
+    const s=await state(db,'pages');
+    return s?.enabled&&!s.busy&&Number.isSafeInteger(s.epoch)&&s.epoch>=0?s.epoch:null;
+  }catch{return null}
+}
+export async function getD1ReaderSnapshot<T extends Item>(chapterId:string,epoch:number):Promise<{pages:T[];grant:ReaderPageGrant}|null>{
+  const db=binding();if(!db)return null;
+  try{
+    // One consistent SELECT, including a manifest with zero pages.
+    const result=await stmt(db,`SELECT m.epoch,m.saved_at,m.row_count,r.json
+      FROM cm_replica_manifest m
+      JOIN cm_replica_state s ON s.group_name=m.group_name AND s.epoch=m.epoch
+      LEFT JOIN cm_replica_rows r ON r.group_name=m.group_name AND r.cache_key=m.cache_key AND r.epoch=m.epoch
+      WHERE m.group_name='pages' AND m.cache_key=? AND m.epoch=?
+      AND s.enabled=1 AND m.expires_at>? AND ${busySQL} ORDER BY r.ordinal`,
+      chapterId,epoch,Date.now()).all<{epoch:number;saved_at:number;row_count:number;json:string|null}>();
+    const manifest=result.results[0];
+    if(!manifest||!result.success||!Number.isSafeInteger(manifest.saved_at))return null;
+    const pages=result.results.filter(r=>r.json!==null).map(r=>JSON.parse(r.json!) as T);
+    if(pages.length!==manifest.row_count||pages.some(p=>String(p.chapter_id)!==chapterId))return null;
+    return {pages,grant:{epoch,savedAt:manifest.saved_at}};
+  }catch{return null}
+}
+// Revoke only the mismatching snapshot. Never overwrite newer data or another
+// chapter. The normal lazy refresh will refill the expired manifest on next read.
+export async function revokeReaderSnapshot(chapterId:string,grant:ReaderPageGrant){
+  const db=binding();if(!db)return;
+  try{
+    await stmt(db,`UPDATE cm_replica_manifest SET expires_at=0
+      WHERE group_name='pages' AND cache_key=? AND epoch=? AND saved_at=? AND expires_at>0`,
+      chapterId,grant.epoch,grant.savedAt).run();
+  }catch{/* Route does not mint a grant for this snapshot. */}
+}
+// One indexed query per image, no writes. Always check current enabled state,
+// writer fence, expiry and the signed manifest revision in the SAME query.
+export async function findD1GrantedPage(chapterId:string,pageId:string,grant:ReaderPageGrant):Promise<string|null>{
   const db=binding();if(!db)return null;
   try{
     const row=await stmt(db,`SELECT r.json FROM cm_replica_rows r
       JOIN cm_replica_manifest m ON m.group_name=r.group_name AND m.cache_key=r.cache_key AND m.epoch=r.epoch
       JOIN cm_replica_state s ON s.group_name=r.group_name AND s.epoch=r.epoch
-      WHERE r.group_name='pages' AND r.cache_key=? AND r.row_id=? AND s.enabled=1 AND m.expires_at>? AND ${busySQL}`,chapterId,pageId,Date.now()).first<{json:string}>();
+      WHERE r.group_name='pages' AND r.cache_key=? AND r.row_id=? AND r.epoch=?
+      AND m.saved_at=? AND s.enabled=1 AND m.expires_at>? AND ${busySQL}`,
+      chapterId,pageId,grant.epoch,grant.savedAt,Date.now()).first<{json:string}>();
     const p=row&&JSON.parse(row.json);
-    return p&&String(p.chapter_id)===chapterId&&String(p.id)===pageId&&typeof p.object_key==='string'?p.object_key:null;
+    return p&&String(p.chapter_id)===chapterId&&String(p.id)===pageId&&typeof p.object_key==='string'&&p.object_key?p.object_key:null;
+  }catch{return null}
+}
+// Old helper retained for tests and non-authorizing mapping lookups.
+export async function findD1Page(chapterId:string,pageId:string):Promise<string|null>{
+  const db=binding();if(!db)return null;
+  try{
+    const manifest=await getManifest(db,'pages',chapterId);
+    return manifest?findD1GrantedPage(chapterId,pageId,{epoch:manifest.epoch,savedAt:manifest.saved_at}):null;
   }catch{return null}
 }
 // Positive lookup only: public catalog metadata, never an access grant.
